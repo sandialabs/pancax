@@ -1,5 +1,7 @@
+# Single precision is enough for this problem and is much faster:
+#   pancax -i example_incompressible_2d.py -p single -v
 from pancax import *
-from pancax.networks.parameters import Parameters_v2
+# from pancax.networks.parameters import Parameters_v2
 
 ##################
 # for reproducibility
@@ -49,28 +51,28 @@ problem = ForwardProblem(domain, physics, dirichlet_bcs=dirichlet_bcs)
 # ML setup
 ##################
 loss_function = EnergyLoss()
-network = ResNet(3, 2, 50, 5, jax.nn.tanh, key)
-# params = Parameters(
-#   problem, key, 
-#   dirichlet_bc_func=dirichlet_bc_func,
-#   seperate_networks=False
-# )
-params = Parameters_v2(key, problem, network)
+params = Parameters(
+  problem, key, 
+  dirichlet_bc_func=dirichlet_bc_func,
+  seperate_networks=False
+)
+# To impose the BCs with distance functions instead, use the lines below with
+# learning_rate=1.0e-4 and 10000 epochs. Starting at 1.0e-3 gives NaNs.
+# network = ResNet(3, 2, 50, 5, jax.nn.tanh, key)
+# params = Parameters_v2(key, problem, network)
 print(params)
 
 ##################
 # train network
 ##################
-opt = Adam(loss_function, learning_rate=1.0e-4, has_aux=True, clip_gradients=False)
+opt = Adam(loss_function, learning_rate=1.0e-3, has_aux=True, clip_gradients=False)
 # opt = LBFGS(loss_function)
-# opt, opt_st = opt.init(params)
 opt_st = opt.init(params)
 
-for epoch in range(10000):
-  params, opt_st, loss = opt.step(params, opt_st, problem)
-  if epoch % 100 == 0:
-    print(epoch, flush=True)
-    print(loss, flush=True)
+for epoch in range(0, 5000, 100):
+  params, opt_st, losses = opt.run(params, opt_st, 100, problem)
+  loss, aux = losses
+  print(epoch + 100, loss[-1], flush=True)
 
 
 # # now try planestress after pre-training

@@ -2,7 +2,7 @@ from .base import Scalar, State, Tensor
 from .base import HyperelasticModel, HyperViscoElastic
 from .base import PronySeries, ShiftFactorModel
 from jax import vmap
-from ....math import tensor_math
+from ....math import small_matrix, tensor_math
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -86,7 +86,7 @@ class SimpleFeFv(HyperViscoElastic):
     def non_equilibrium_branch(self, grad_u, Fv_old, dt, G, tau, a_T):
         tau = a_T * tau
         F = self.deformation_gradient(grad_u)
-        Fe_trial = F @ jnp.linalg.inv(Fv_old)
+        Fe_trial = F @ small_matrix.inv(Fv_old)
         Ee_trial = tensor_math.mtk_log_sqrt(Fe_trial.T @ Fe_trial)
         delta_Ev = self.state_increment(Ee_trial, G, tau, dt)
         Ee = Ee_trial - delta_Ev

@@ -56,7 +56,11 @@ def rtsafe_(f, x0, bracket, settings):
     # from Numerical Recipes
 
     max_iters = settings.max_iters
-    x_tol = settings.x_tol
+    # A step tolerance below the resolution of the working precision can never
+    # be met, e.g. the default of 1e-13 in single precision. The loop would
+    # then hit max_iters and return nan, so floor it near machine epsilon.
+    eps = jnp.finfo(jnp.result_type(x0, bracket)).eps
+    x_tol = jnp.maximum(settings.x_tol, 50. * eps)
     r_tol = settings.r_tol
 
     f_and_fprime = jax.value_and_grad(f)

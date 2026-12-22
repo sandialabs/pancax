@@ -191,3 +191,23 @@ def test_solves_when_right_bracket_is_solution(srf_fixture):
     # self.assertNear(root, 0.0, 12)
     assert converged
     assert jnp.allclose(root, 0., rtol=1.e-12)
+
+
+def test_find_root_default_settings_single_precision():
+    import jax
+    import jax.numpy as jnp
+    import pancax.math.scalar_root_find as ScalarRootFind
+
+    # the default x_tol is far below single precision resolution
+    roots = jnp.linspace(0.1, 3., 50, dtype=jnp.float32)
+    bracket = jnp.array([0., 10.], dtype=jnp.float32)
+    settings = ScalarRootFind.get_settings()
+
+    def solve(a):
+        return ScalarRootFind.find_root(
+            lambda x: x**3 - a**3, jnp.float32(1.), bracket, settings
+        )[0]
+
+    x = jax.vmap(solve)(roots)
+    assert x.dtype == jnp.float32
+    assert jnp.allclose(x, roots, rtol=1.e-5)

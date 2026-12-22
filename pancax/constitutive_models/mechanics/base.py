@@ -1,6 +1,6 @@
 from abc import abstractmethod
 from ..base import ConstitutiveModel, Scalar, Tensor
-from ...math import tensor_math
+from ...math import small_matrix, tensor_math
 from typing import Tuple
 import jax
 import jax.numpy as jnp
@@ -96,7 +96,7 @@ class MechanicsModel(ConstitutiveModel):
         $$
         """
         F = self.deformation_gradient(grad_u)
-        J = jnp.linalg.det(F)
+        J = small_matrix.det(F)
         # J = jax.lax.cond(J <= 0.0, lambda _: 1.0e3, lambda x: x, J)
 
         # if J <= 0.0:

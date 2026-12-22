@@ -275,7 +275,6 @@ def iter_element_blocks(mesh) -> Iterable[ElementBlock]:
             # TODO fix this for multi block
             conn = mesh.conns
             elem_ids = blocks[block]
-            print(conn)
             if elem_type is None or conn is None:
                 raise AttributeError(
                     "Could not infer elem_type/connectivity from mesh.blocks."

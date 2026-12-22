@@ -1,5 +1,6 @@
 from jaxtyping import Array, Float, Int
 from .mesh import Mesh
+from pancax.math import small_matrix
 from pancax.fem.quadrature_rules import QuadratureRule
 from pancax.fem.elements.base_element import ShapeFunctions
 from pancax.timer import Timer
@@ -64,7 +65,7 @@ class NonAllocatedFunctionSpace(eqx.Module):
         Js = jax.vmap(lambda x, dN: (x.T @ dN).T, in_axes=(None, 0))(
             X, self.shape_functions.gradients
         )
-        return jax.vmap(lambda J, w: np.linalg.det(J) * w, in_axes=(0, 0))(
+        return jax.vmap(lambda J, w: small_matrix.det(J) * w, in_axes=(0, 0))(
             Js, self.quadrature_rule.wgauss
         )
 
@@ -83,7 +84,7 @@ class NonAllocatedFunctionSpace(eqx.Module):
         Js = jax.vmap(lambda x, dN: (x.T @ dN).T, in_axes=(None, 0))(
             X, self.shape_functions.gradients
         )
-        Jinvs = jax.vmap(lambda J: np.linalg.inv(J), in_axes=(0,))(Js)
+        Jinvs = jax.vmap(lambda J: small_matrix.inv(J), in_axes=(0,))(Js)
         return jax.vmap(lambda Jinv, dN: (Jinv @ dN.T).T, in_axes=(0, 0))(
             Jinvs, self.shape_functions.gradients
         )
@@ -228,7 +229,7 @@ def map_element_shape_grads(
     Js = jax.vmap(lambda x, dN: (x.T @ dN).T, in_axes=(None, 0))(
         Xn, shapeGradients
     )
-    Jinvs = jax.vmap(lambda J: np.linalg.inv(J), in_axes=(0,))(Js)
+    Jinvs = jax.vmap(lambda J: small_matrix.inv(J), in_axes=(0,))(Js)
     return jax.vmap(lambda Jinv, dN: (Jinv @ dN.T).T, in_axes=(0, 0))(
         Jinvs, shapeGradients
     )
@@ -241,7 +242,7 @@ def compute_element_volumes(
     Js = jax.vmap(lambda x, dN: (x.T @ dN).T, in_axes=(None, 0))(
         Xn, shapeGradients
     )
-    return jax.vmap(lambda J, w: np.linalg.det(J) * w, in_axes=(0, 0))(
+    return jax.vmap(lambda J, w: small_matrix.det(J) * w, in_axes=(0, 0))(
         Js, weights
     )
 
