@@ -63,7 +63,9 @@ def rtsafe_(f, x0, bracket, settings):
     x_tol = jnp.maximum(settings.x_tol, 50. * eps)
     r_tol = settings.r_tol
 
-    f_and_fprime = jax.value_and_grad(f)
+    # forward mode is the cheaper choice for one input and one output
+    def f_and_fprime(x):
+        return jax.jvp(f, (x,), (jnp.ones_like(x),))
 
     converged = False
 

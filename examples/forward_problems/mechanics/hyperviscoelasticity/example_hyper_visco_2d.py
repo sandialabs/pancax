@@ -1,3 +1,5 @@
+# Single precision is enough for this problem and is much faster:
+#   pancax -i example_hyper_visco_2d.py -p single -v
 from pancax import *
 
 ##################
@@ -63,28 +65,25 @@ model = SimpleFeFv(
     WLF(C1=17.44, C2=51.6, theta_ref=60.0),
 )
 physics = SolidMechanics(model, PlaneStrain())
-# physics = physics.update_dirichlet_bc_func(dirichlet_bc_func)
 
-ics = []
 dirichlet_bcs = [
-    DirichletBC("nset_1", 0),
-    DirichletBC("nset_1", 1),
-    # DirichletBC("nset_3", 2),
-    DirichletBC("nset_3", 0),
-    DirichletBC("nset_3", 1),
-    # DirichletBC("nset_5", 2)
+    DirichletBC(component=0, nset_name="nset_1", sset_name="sset_1"),
+    DirichletBC(
+        component=1, function=lambda x, t: jnp.minimum(t, 1.0),
+        nset_name="nset_1", sset_name="sset_1"
+    ),
+    DirichletBC(component=0, nset_name="nset_3", sset_name="sset_3"),
+    DirichletBC(component=1, nset_name="nset_3", sset_name="sset_3"),
 ]
-neumann_bcs = []
 
 ##################
 # problem setup
 ##################
-problem = ForwardProblem(domain, physics, ics, dirichlet_bcs, neumann_bcs)
+problem = ForwardProblem(domain, physics, dirichlet_bcs=dirichlet_bcs)
 
 ##################
 # ML setup
 ##################
-# loss_function = PathDependentEnergyLoss()
 loss_function = EnergyLoss(is_path_dependent=True)
 
 params = Parameters(
@@ -98,30 +97,27 @@ print(params)
 # train network
 ##################
 opt = Adam(loss_function, learning_rate=1.0e-3, has_aux=True, clip_gradients=False)
-opt, opt_st = opt.init(params)
-for epoch in range(25000):
-    params, opt_st, loss = opt.step(params, opt_st, problem)
-    # logger.log_loss(loss, epoch)
-    if epoch % 100 == 0:
-        print(epoch, flush=True)
-        print(loss, flush=True)
-        # print(params.state[0, :, :, :])
-        # print(params.physics.constitutive_model)
+opt_st = opt.init(params)
+for epoch in range(0, 5000, 100):
+    params, opt_st, losses = opt.run(params, opt_st, 100, problem)
+    loss, aux = losses
+    print(epoch + 100, loss[-1], flush=True)
 
-    if epoch % 10000 == 0:
-        pp.init(
-            params,
-            problem,
-            f"output_{str(epoch).zfill(6)}.e",
-            node_variables=[
-                "field_values",
-                "internal_force"
-            ],
-            # element_variables=["deformation_gradients"],
-            element_variables=[
-                "deformation_gradient",
-                "state_variables"
-            ]
-        )
-        pp.write_outputs(params, problem)
-        pp.close()
+##################
+# post-processing
+##################
+pp.init(
+    params,
+    problem,
+    "output.e",
+    node_variables=[
+        "field_values",
+        "internal_force"
+    ],
+    element_variables=[
+        "deformation_gradient",
+        "state_variables"
+    ]
+)
+pp.write_outputs(params, problem)
+pp.close()

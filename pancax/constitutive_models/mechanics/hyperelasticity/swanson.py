@@ -33,23 +33,33 @@ class Swanson(HyperelasticModel):
         tau_cutoff = (1.0 / 3.0) * (3.0 + self.cutoff_strain**2) - 1.0
 
         # kinematics
-        J = self.jacobian(grad_u)
-        I_1_bar = self.I1_bar(grad_u)
-        I_2_bar = self.I2_bar(grad_u)
+        J, log_J, I_1_bar, I_2_bar = self.distortional_invariants(grad_u)
         tau_1 = (1.0 / 3.0) * I_1_bar - 1.0
         tau_2 = (1.0 / 3.0) * I_2_bar - 1.0
         tau_tilde_1 = tau_1 + tau_cutoff
         tau_tilde_2 = tau_2 + tau_cutoff
 
+        # powers of tau_tilde share its logarithm. Zero is treated apart since
+        # it is a valid value (undeformed with no cutoff) but log(0) isn't
+        is_zero_1, is_zero_2 = tau_tilde_1 == 0.0, tau_tilde_2 == 0.0
+        log_tau_1 = jnp.log(jnp.where(is_zero_1, 1.0, tau_tilde_1))
+        log_tau_2 = jnp.log(jnp.where(is_zero_2, 1.0, tau_tilde_2))
+
+        def power_1(n):
+            return jnp.where(is_zero_1, 0.0, jnp.exp(n * log_tau_1))
+
+        def power_2(n):
+            return jnp.where(is_zero_2, 0.0, jnp.exp(n * log_tau_2))
+
         # constitutive
-        W_vol = K * (J * jnp.log(J) - J + 1.0)
+        W_vol = K * (J * log_J - J + 1.0)
         W_dev_tau = (
             3.0
             / 2.0
             * (
-                A1 / (P1 + 1.0) * (tau_tilde_1 ** (P1 + 1.0))
-                + B1 / (Q1 + 1.0) * (tau_tilde_2 ** (Q1 + 1.0))
-                + C1 / (R1 + 1.0) * (tau_tilde_1 ** (R1 + 1.0))
+                A1 / (P1 + 1.0) * power_1(P1 + 1.0)
+                + B1 / (Q1 + 1.0) * power_2(Q1 + 1.0)
+                + C1 / (R1 + 1.0) * power_1(R1 + 1.0)
             )
         )
         W_dev_cutoff = (

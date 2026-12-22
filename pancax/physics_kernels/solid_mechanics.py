@@ -1,8 +1,9 @@
 from abc import abstractmethod
 from .base import BaseEnergyFormPhysics, element_pp, _output_names
-from pancax.math import scalar_root_find
+from pancax.math import scalar_root_find, small_matrix
 from pancax.math.tensor_math import tensor_2D_to_3D
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 
 
@@ -51,21 +52,27 @@ class PlaneStress(AbstractMechanicsFormulation):
     def modify_field_gradient(
         self, constitutive_model, grad_u, theta, state_old, dt
     ):
-        def func(grad_u_33, constitutive_model, grad_u, theta, state_old, dt):
-            grad_u = self.displacement_gradient(grad_u_33, grad_u)
-            return constitutive_model.cauchy_stress(
-                grad_u, theta, state_old, dt
-            )[0][2, 2]
+        # With no out of plane shear, sigma_33 = P_33 * F_33 / J. So sigma_33
+        # vanishes when P_33 = d(energy) / d(F_33) does, which takes a single
+        # directional derivative rather than the whole stress tensor
+        def energy(grad_u_33):
+            return constitutive_model.energy(
+                self.displacement_gradient(grad_u_33, grad_u),
+                theta, state_old, dt
+            )[0]
 
-        def my_func(x):
-            return func(x, constitutive_model, grad_u, theta, state_old, dt)
+        def pk1_stress_33(grad_u_33):
+            return jax.jvp(
+                energy, (grad_u_33,), (jnp.ones_like(grad_u_33),)
+            )[1]
 
-        # TODO make below options
-        root_guess = 0.05
+        # start from the incompressible solution, clipped to the bracket below
+        root_guess = 1. / small_matrix.det(jnp.eye(2) + grad_u) - 1.
+        # TODO make below an option
         root_bracket = jnp.array([-0.99, 10.])
 
         root, _ = scalar_root_find.find_root(
-            my_func, root_guess, root_bracket, self.settings
+            pk1_stress_33, root_guess, root_bracket, self.settings
         )
         grad_u = self.displacement_gradient(root, grad_u)
         return grad_u

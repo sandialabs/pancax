@@ -62,12 +62,8 @@ class NonAllocatedFunctionSpace(eqx.Module):
         return np.sum(el_vals)
 
     def JxWs(self, X: Float[Array, "nn nd"]) -> Float[Array, "nq"]:
-        Js = jax.vmap(lambda x, dN: (x.T @ dN).T, in_axes=(None, 0))(
-            X, self.shape_functions.gradients
-        )
-        return jax.vmap(lambda J, w: small_matrix.det(J) * w, in_axes=(0, 0))(
-            Js, self.quadrature_rule.wgauss
-        )
+        Js = small_matrix.sum_over_nodes(self.shape_functions.gradients, X)
+        return small_matrix.det(Js) * self.quadrature_rule.wgauss
 
     @property
     def num_quadrature_points(self):
@@ -81,12 +77,12 @@ class NonAllocatedFunctionSpace(eqx.Module):
     def shape_function_gradients(
         self, X: Float[Array, "nn nd"]
     ) -> Float[Array, "nq nnpe nd"]:
-        Js = jax.vmap(lambda x, dN: (x.T @ dN).T, in_axes=(None, 0))(
-            X, self.shape_functions.gradients
-        )
-        Jinvs = jax.vmap(lambda J: small_matrix.inv(J), in_axes=(0,))(Js)
-        return jax.vmap(lambda Jinv, dN: (Jinv @ dN.T).T, in_axes=(0, 0))(
-            Jinvs, self.shape_functions.gradients
+        dNs = self.shape_functions.gradients
+        Jinvs = small_matrix.inv(small_matrix.sum_over_nodes(dNs, X))
+        # elementwise version of dNs @ Jinvs^T
+        return sum(
+            dNs[:, :, k, None] * Jinvs[:, None, :, k]
+            for k in range(dNs.shape[-1])
         )
 
 

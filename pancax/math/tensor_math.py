@@ -1,12 +1,14 @@
 from functools import partial
+from jax import custom_derivatives
 from jax import custom_jvp
 from jax import jacfwd
+from jax import jvp
 from jax import lax
 from jax import vmap
 from jax.lax import while_loop
 from jax.scipy import linalg
 from pancax.fem.quadrature_rules import create_padded_quadrature_rule_1D
-from pancax.math import math
+from pancax.math import math, small_matrix
 import jax.numpy as np
 
 
@@ -74,6 +76,12 @@ def tensor_2D_to_3D(H):
 #
 #  Outside this range use  eigen_sym33_unit
 def eigen_sym33_non_unit(tensor):
+    evals, evecs = _eigen_sym33_non_unit_unsorted(tensor)
+    idx = np.argsort(evals)
+    return evals[idx], evecs[:, idx]
+
+
+def _eigen_sym33_non_unit_unsorted(tensor):
     cxx = tensor[0, 0]
     cyy = tensor[1, 1]
     czz = tensor[2, 2]
@@ -271,19 +279,23 @@ def eigen_sym33_non_unit(tensor):
 
     evals = np.array([eval0, eval1, eval2])
     evecs = np.column_stack((evec0, evec1, evec2))
-
-    # idx = np.arange(3)  # np.argsort(evals)
-    idx = np.argsort(evals)
-
-    return evals[idx], evecs[:, idx]
+    return evals, evecs
 
 
 def eigen_sym33_unit(tensor):
+    evals, evecs = _eigen_sym33_unit_unsorted(tensor)
+    idx = np.argsort(evals)
+    return evals[idx], evecs[:, idx]
+
+
+# Isotropic tensor functions do not depend on the order of the eigenvalues, so
+# they can skip the sort, which can't be fused with the operations around it.
+def _eigen_sym33_unit_unsorted(tensor):
     cmax = np.linalg.norm(tensor, ord=np.inf)
     cmaxInv = if_then_else(cmax > 0.0, 1.0 / cmax, 1.0)
     scaledTensor = cmaxInv * tensor
 
-    evals, evecs = eigen_sym33_non_unit(scaledTensor)
+    evals, evecs = _eigen_sym33_non_unit_unsorted(scaledTensor)
 
     evec0 = evecs[:, 0] / np.linalg.norm(evecs[:, 0])
     evec1 = evecs[:, 1] / np.linalg.norm(evecs[:, 1])
@@ -334,184 +346,257 @@ def cos_of_acos_divided_by_3(x):
     return numer / denom
 
 
+# Helpers for isotropic functions of a symmetric 3x3 tensor, i.e.
+# f(A) = V diag(f(lam)) V^T. The derivative in the direction H is
+# V (D * V^T H V) V^T, where D holds the divided differences
+# D_ij = (f(lam_i) - f(lam_j)) / (lam_i - lam_j) and D_ii = f'(lam_i)
+def _from_eigen_basis(V, A):
+    return small_matrix.matmul(small_matrix.matmul(V, A), V.T)
+
+
+def _to_eigen_basis(V, A):
+    return small_matrix.matmul(small_matrix.matmul(V.T, sym(A)), V)
+
+
+def _symmetric_from_pairs(diag, d01, d12, d20):
+    return np.array([
+        [diag[0], d01, d20],
+        [d01, diag[1], d12],
+        [d20, d12, diag[2]]
+    ])
+
+
+def _log_divided_differences(lam, x):
+    """
+    :param lam: eigenvalues
+    :param x: log(lam)
+    """
+    def pair(i, j):
+        close = np.abs(lam[i] - lam[j]) <= 0.05 * np.minimum(lam[i], lam[j])
+        dlam = np.where(close, 1.0, lam[i] - lam[j])
+        return np.where(
+            close,
+            relative_log_difference_taylor(lam[i], lam[j]),
+            (x[i] - x[j]) / dlam
+        )
+
+    return _symmetric_from_pairs(1.0 / lam, pair(0, 1), pair(1, 2), pair(2, 0))
+
+
+def _pow_divided_differences(lam, x, m):
+    """
+    Written as the divided differences of exp(m x), with x = log(lam), times
+    those of the logarithm so that repeated eigenvalues are well behaved
+    """
+    q = np.exp(0.5 * m * x)
+    p = q * q
+
+    def pair(i, j):
+        dx = x[i] - x[j]
+        z = 0.5 * m * dx
+        z2 = z * z
+        close = np.abs(z) < 0.05
+        # m * sinh(z) / z, scaled by exp(m * (x_i + x_j) / 2)
+        series = 1.0 + z2 / 6.0 * (1.0 + z2 / 20.0 * (1.0 + z2 / 42.0))
+        return np.where(
+            close,
+            m * q[i] * q[j] * series,
+            (p[i] - p[j]) / np.where(close, 1.0, dx)
+        )
+
+    D = _symmetric_from_pairs(m * p, pair(0, 1), pair(1, 2), pair(2, 0))
+    return D * _log_divided_differences(lam, x)
+
+
+def _second_divided_differences(lam, D, coefficients, scale):
+    """
+    Second divided differences f[lam_i, lam_k, lam_j], indexed by [i][k][j].
+    Entries with i = k aren't needed and are zero.
+
+    These follow from the first ones, D, unless the eigenvalues are close. Then
+    they come from the Taylor series of f around the mean of the eigenvalues.
+
+    :param coefficients: c_2, c_3, ... in
+        f(M (1 + y)) = scale(M) (c_0 + c_1 y + c_2 y^2 + ...)
+    """
+    def evaluate(i, k, j):
+        a, b, c = lam[i], lam[k], lam[j]
+        # put the pair that is furthest apart in the denominator
+        dab, dbc, dac = np.abs(a - b), np.abs(b - c), np.abs(a - c)
+        use_ac = (dac >= dab) & (dac >= dbc)
+        use_ab = ~use_ac & (dab >= dbc)
+        num = np.where(
+            use_ac, D[i, k] - D[k, j],
+            np.where(use_ab, D[i, j] - D[k, j], D[i, k] - D[i, j])
+        )
+        den = np.where(use_ac, a - c, np.where(use_ab, a - b, b - c))
+
+        M = (a + b + c) / 3.0
+        close = np.abs(den) <= 0.05 * M
+        x, y, z = a / M - 1.0, b / M - 1.0, c / M - 1.0
+        # Complete homogeneous symmetric polynomials h_n of x, y and z, which
+        # are the divided differences of y^(n + 2). Note x + y + z = 0.
+        e2, e3 = x * y + y * z + z * x, x * y * z
+        h = [1.0, 0.0, -e2]
+        for n in range(3, len(coefficients)):
+            h.append(-e2 * h[n - 2] + e3 * h[n - 3])
+        series = sum(c_n * h_n for c_n, h_n in zip(coefficients, h))
+        return np.where(
+            close,
+            scale(M) * series / (M * M),
+            num / np.where(close, 1.0, den)
+        )
+
+    # symmetric in all of its arguments
+    vals = {
+        (i, k, j): evaluate(i, k, j)
+        for i in range(3) for k in range(i, 3) for j in range(k, 3)
+        if not i == k == j
+    }
+    zero = np.zeros_like(lam[0])
+    return np.array([[[
+        zero if i == k else vals[tuple(sorted((i, k, j)))]
+        for j in range(3)] for k in range(3)] for i in range(3)
+    ])
+
+
+_N_TAYLOR = 10
+_LOG_COEFFICIENTS = [(-1.0)**(n + 1) / n for n in range(2, 2 + _N_TAYLOR)]
+
+
+def _pow_coefficients(m):
+    c = [m]
+    for n in range(2, 2 + _N_TAYLOR):
+        c.append(c[-1] * (m - n + 1.0) / n)
+    return c[1:]
+
+
 @custom_jvp
+def mtk_log_sqrt_and_pow(A, m):
+    """
+    ``mtk_log_sqrt(A)`` and ``mtk_pow(A, m)`` from one eigen decomposition.
+
+    Also differentiable with respect to ``m``. First and second derivatives
+    are correct for repeated eigenvalues, higher ones only for distinct ones.
+    As ``expm(c * mtk_log_sqrt(A)) = mtk_pow(A, c / 2)``, this replaces matrix
+    exponentials of tensors that are coaxial with a logarithmic strain.
+    """
+    lam, V = _eigen_sym33_unit_unsorted(A)
+    x = np.log(lam)
+    return (
+        _from_eigen_basis(V, np.diag(0.5 * x)),
+        _from_eigen_basis(V, np.diag(np.exp(m * x)))
+    )
+
+
+# NOTE: this gets its primals by calling the function itself, so that higher
+# derivatives also go through this rule. The compiler removes repeated work.
+@partial(mtk_log_sqrt_and_pow.defjvp, symbolic_zeros=True)
+def _mtk_log_sqrt_and_pow_jvp(primals, tangents):
+    A, m = primals
+    H, dm = tangents
+    log_sqrtA, powA = mtk_log_sqrt_and_pow(A, m)
+    dlog, dpow = np.zeros_like(A), np.zeros_like(A)
+
+    if not _is_zero(H):
+        lam, V = _safe_eigen_sym33(A)
+        x = np.log(lam)
+        h = _to_eigen_basis(V, H)
+        log_correction, pow_correction = _close_pair_correction(A, m)
+
+        def derivative(D, correction):
+            c = sum(correction[:, n, :] * h[None, n, :] for n in range(3))
+            return _from_eigen_basis(V, D * h + c + c.T)
+
+        dlog = derivative(
+            0.5 * _log_divided_differences(lam, x), log_correction
+        )
+        dpow = derivative(_pow_divided_differences(lam, x, m), pow_correction)
+
+    if not _is_zero(dm):
+        # A^m log(A)
+        dpow = dpow + 2.0 * dm * small_matrix.matmul(log_sqrtA, powA)
+    return (log_sqrtA, powA), (dlog, dpow)
+
+
+# Second derivatives of isotropic functions need the derivatives of the
+# eigenvectors, dV = V W with W_ik = K_ik / (lam_k - lam_i). This is singular
+# for repeated eigenvalues, although its product with the differences of
+# divided differences that it appears with is not:
+#     W_ik (D_kj - D_ij) = K_ik f[lam_i, lam_k, lam_j]
+# So for close pairs, W_ik is set to zero and the right hand side is added.
+def _close_pairs(lam):
+    # balances round off, eps / tol, with the range where this is used
+    tol = np.finfo(lam.dtype).eps ** (1.0 / 3.0)
+    dlam = lam[None, :] - lam[:, None]
+    return np.abs(dlam) <= tol * np.max(np.abs(lam)), dlam
+
+
+@custom_jvp
+def _safe_eigen_sym33(A):
+    return _eigen_sym33_unit_unsorted(A)
+
+
+@_safe_eigen_sym33.defjvp
+def _safe_eigen_sym33_jvp(primals, tangents):
+    lam, V = _safe_eigen_sym33(*primals)
+    k = _to_eigen_basis(V, *tangents)
+    close, dlam = _close_pairs(lam)
+    W = np.where(close, 0.0, k / np.where(close, 1.0, dlam))
+    return (lam, V), (np.diag(k), small_matrix.matmul(V, W))
+
+
+@custom_jvp
+def _close_pair_correction(A, m):
+    """
+    Zero, but its derivative is ``K_ik f[lam_i, lam_k, lam_j]`` for the close
+    pairs i, k of the logarithm and the power.
+
+    A custom rule on the derivative that uses this would be simpler, but Jax
+    drops rules on functions of tangents when it builds a reverse pass.
+    """
+    # Has to depend on A for vmap to work in all cases. The compiler sees that
+    # it is a constant.
+    zero = np.where(False, A[0, 0], np.zeros_like(A[0, 0]))
+    zeros = np.broadcast_to(zero, (3, 3, 3))
+    return zeros, zeros
+
+
+@partial(_close_pair_correction.defjvp, symbolic_zeros=True)
+def _close_pair_correction_jvp(primals, tangents):
+    A, m = primals
+    K, _ = tangents
+    zeros = _close_pair_correction(A, m)
+    if _is_zero(K):
+        return zeros, zeros
+
+    lam, V = _safe_eigen_sym33(A)
+    x = np.log(lam)
+    close, _ = _close_pairs(lam)
+    k = np.where(close, _to_eigen_basis(V, K), 0.0)[:, :, None]
+    return zeros, (
+        0.5 * k * _second_divided_differences(
+            lam, _log_divided_differences(lam, x),
+            _LOG_COEFFICIENTS, lambda M: 1.0
+        ),
+        k * _second_divided_differences(
+            lam, _pow_divided_differences(lam, x, m),
+            _pow_coefficients(m), lambda M: np.exp(m * np.log(M))
+        )
+    )
+
+
+def _is_zero(tangent):
+    return isinstance(tangent, custom_derivatives.SymbolicZero)
+
+
 def mtk_log_sqrt(A):
-    lam, V = eigen_sym33_unit(A)
-    return V @ np.diag(0.5 * np.log(lam)) @ V.T
+    # the power isn't computed when it isn't used
+    return mtk_log_sqrt_and_pow(A, 1.0)[0]
 
 
-@mtk_log_sqrt.defjvp
-def mtk_log_sqrt_jvp(Cpack, Hpack):
-    (C,) = Cpack
-    (H,) = Hpack
-
-    logSqrtC = mtk_log_sqrt(C)
-    lam, V = eigen_sym33_unit(C)
-
-    lam1 = lam[0]
-    lam2 = lam[1]
-    lam3 = lam[2]
-
-    e1 = V[:, 0]
-    e2 = V[:, 1]
-    e3 = V[:, 2]
-
-    hHat = 0.5 * (V.T @ H @ V)
-
-    l1111 = hHat[0, 0] / lam1
-    l2222 = hHat[1, 1] / lam2
-    l3333 = hHat[2, 2] / lam3
-
-    l1212 = 0.5 * (hHat[0, 1] + hHat[1, 0]) * \
-        relative_log_difference(lam1, lam2)
-    l2323 = 0.5 * (hHat[1, 2] + hHat[2, 1]) * \
-        relative_log_difference(lam2, lam3)
-    l3131 = 0.5 * (hHat[2, 0] + hHat[0, 2]) * \
-        relative_log_difference(lam3, lam1)
-
-    t00 = (
-        l1111 * e1[0] * e1[0]
-        + l2222 * e2[0] * e2[0]
-        + l3333 * e3[0] * e3[0]
-        + 2 * l1212 * e1[0] * e2[0]
-        + 2 * l2323 * e2[0] * e3[0]
-        + 2 * l3131 * e3[0] * e1[0]
-    )
-    t11 = (
-        l1111 * e1[1] * e1[1]
-        + l2222 * e2[1] * e2[1]
-        + l3333 * e3[1] * e3[1]
-        + 2 * l1212 * e1[1] * e2[1]
-        + 2 * l2323 * e2[1] * e3[1]
-        + 2 * l3131 * e3[1] * e1[1]
-    )
-    t22 = (
-        l1111 * e1[2] * e1[2]
-        + l2222 * e2[2] * e2[2]
-        + l3333 * e3[2] * e3[2]
-        + 2 * l1212 * e1[2] * e2[2]
-        + 2 * l2323 * e2[2] * e3[2]
-        + 2 * l3131 * e3[2] * e1[2]
-    )
-
-    t01 = (
-        l1111 * e1[0] * e1[1]
-        + l2222 * e2[0] * e2[1]
-        + l3333 * e3[0] * e3[1]
-        + l1212 * (e1[0] * e2[1] + e2[0] * e1[1])
-        + l2323 * (e2[0] * e3[1] + e3[0] * e2[1])
-        + l3131 * (e3[0] * e1[1] + e1[0] * e3[1])
-    )
-    t12 = (
-        l1111 * e1[1] * e1[2]
-        + l2222 * e2[1] * e2[2]
-        + l3333 * e3[1] * e3[2]
-        + l1212 * (e1[1] * e2[2] + e2[1] * e1[2])
-        + l2323 * (e2[1] * e3[2] + e3[1] * e2[2])
-        + l3131 * (e3[1] * e1[2] + e1[1] * e3[2])
-    )
-    t20 = (
-        l1111 * e1[2] * e1[0]
-        + l2222 * e2[2] * e2[0]
-        + l3333 * e3[2] * e3[0]
-        + l1212 * (e1[2] * e2[0] + e2[2] * e1[0])
-        + l2323 * (e2[2] * e3[0] + e3[2] * e2[0])
-        + l3131 * (e3[2] * e1[0] + e1[2] * e3[0])
-    )
-
-    sol = np.array([[t00, t01, t20], [t01, t11, t12], [t20, t12, t22]])
-
-    return logSqrtC, sol
-
-
-@partial(custom_jvp, nondiff_argnums=(1,))
 def mtk_pow(A, m):
-    lam, V = eigen_sym33_unit(A)
-    return V @ np.diag(np.power(lam, m)) @ V.T
-
-
-@mtk_pow.defjvp
-def mtk_pow_jvp(m, Cpack, Hpack):
-    (C,) = Cpack
-    (H,) = Hpack
-
-    powC = mtk_pow(C, m)
-    lam, V = eigen_sym33_unit(C)
-
-    lam1 = lam[0]
-    lam2 = lam[1]
-    lam3 = lam[2]
-
-    e1 = V[:, 0]
-    e2 = V[:, 1]
-    e3 = V[:, 2]
-
-    hHat = m * (V.T @ H @ V)
-
-    l1111 = hHat[0, 0] * np.power(lam1, m - 1)
-    l2222 = hHat[1, 1] * np.power(lam2, m - 1)
-    l3333 = hHat[2, 2] * np.power(lam3, m - 1)
-
-    l1212 = 0.5 * (hHat[0, 1] + hHat[1, 0]) * \
-        relative_log_difference(lam1, lam2)
-    l2323 = 0.5 * (hHat[1, 2] + hHat[2, 1]) * \
-        relative_log_difference(lam2, lam3)
-    l3131 = 0.5 * (hHat[2, 0] + hHat[0, 2]) * \
-        relative_log_difference(lam3, lam1)
-
-    t00 = (
-        l1111 * e1[0] * e1[0]
-        + l2222 * e2[0] * e2[0]
-        + l3333 * e3[0] * e3[0]
-        + 2 * l1212 * e1[0] * e2[0]
-        + 2 * l2323 * e2[0] * e3[0]
-        + 2 * l3131 * e3[0] * e1[0]
-    )
-    t11 = (
-        l1111 * e1[1] * e1[1]
-        + l2222 * e2[1] * e2[1]
-        + l3333 * e3[1] * e3[1]
-        + 2 * l1212 * e1[1] * e2[1]
-        + 2 * l2323 * e2[1] * e3[1]
-        + 2 * l3131 * e3[1] * e1[1]
-    )
-    t22 = (
-        l1111 * e1[2] * e1[2]
-        + l2222 * e2[2] * e2[2]
-        + l3333 * e3[2] * e3[2]
-        + 2 * l1212 * e1[2] * e2[2]
-        + 2 * l2323 * e2[2] * e3[2]
-        + 2 * l3131 * e3[2] * e1[2]
-    )
-
-    t01 = (
-        l1111 * e1[0] * e1[1]
-        + l2222 * e2[0] * e2[1]
-        + l3333 * e3[0] * e3[1]
-        + l1212 * (e1[0] * e2[1] + e2[0] * e1[1])
-        + l2323 * (e2[0] * e3[1] + e3[0] * e2[1])
-        + l3131 * (e3[0] * e1[1] + e1[0] * e3[1])
-    )
-    t12 = (
-        l1111 * e1[1] * e1[2]
-        + l2222 * e2[1] * e2[2]
-        + l3333 * e3[1] * e3[2]
-        + l1212 * (e1[1] * e2[2] + e2[1] * e1[2])
-        + l2323 * (e2[1] * e3[2] + e3[1] * e2[2])
-        + l3131 * (e3[1] * e1[2] + e1[1] * e3[2])
-    )
-    t20 = (
-        l1111 * e1[2] * e1[0]
-        + l2222 * e2[2] * e2[0]
-        + l3333 * e3[2] * e3[0]
-        + l1212 * (e1[2] * e2[0] + e2[2] * e1[0])
-        + l2323 * (e2[2] * e3[0] + e3[2] * e2[0])
-        + l3131 * (e3[2] * e1[0] + e1[2] * e3[0])
-    )
-
-    sol = np.array([[t00, t01, t20], [t01, t11, t12], [t20, t12, t22]])
-
-    return powC, sol
+    return mtk_log_sqrt_and_pow(A, m)[1]
 
 
 def relative_log_difference_taylor(lam1, lam2):
@@ -559,86 +644,7 @@ def log_sqrt(C):
 
 @log_sqrt.defjvp
 def log_jvp(Cpack, Hpack):
-    (C,) = Cpack
-    (H,) = Hpack
-
-    logSqrtC = log_sqrt(C)
-    lam, V = linalg.eigh(C)
-
-    lam1 = lam[0]
-    lam2 = lam[1]
-    lam3 = lam[2]
-
-    e1 = V[:, 0]
-    e2 = V[:, 1]
-    e3 = V[:, 2]
-
-    hHat = 0.5 * (V.T @ H @ V)
-
-    l1111 = hHat[0, 0] / lam1
-    l2222 = hHat[1, 1] / lam2
-    l3333 = hHat[2, 2] / lam3
-
-    l1212 = 0.5 * (hHat[0, 1] + hHat[1, 0]) * \
-        relative_log_difference(lam1, lam2)
-    l2323 = 0.5 * (hHat[1, 2] + hHat[2, 1]) * \
-        relative_log_difference(lam2, lam3)
-    l3131 = 0.5 * (hHat[2, 0] + hHat[0, 2]) * \
-        relative_log_difference(lam3, lam1)
-
-    t00 = (
-        l1111 * e1[0] * e1[0]
-        + l2222 * e2[0] * e2[0]
-        + l3333 * e3[0] * e3[0]
-        + 2 * l1212 * e1[0] * e2[0]
-        + 2 * l2323 * e2[0] * e3[0]
-        + 2 * l3131 * e3[0] * e1[0]
-    )
-    t11 = (
-        l1111 * e1[1] * e1[1]
-        + l2222 * e2[1] * e2[1]
-        + l3333 * e3[1] * e3[1]
-        + 2 * l1212 * e1[1] * e2[1]
-        + 2 * l2323 * e2[1] * e3[1]
-        + 2 * l3131 * e3[1] * e1[1]
-    )
-    t22 = (
-        l1111 * e1[2] * e1[2]
-        + l2222 * e2[2] * e2[2]
-        + l3333 * e3[2] * e3[2]
-        + 2 * l1212 * e1[2] * e2[2]
-        + 2 * l2323 * e2[2] * e3[2]
-        + 2 * l3131 * e3[2] * e1[2]
-    )
-
-    t01 = (
-        l1111 * e1[0] * e1[1]
-        + l2222 * e2[0] * e2[1]
-        + l3333 * e3[0] * e3[1]
-        + l1212 * (e1[0] * e2[1] + e2[0] * e1[1])
-        + l2323 * (e2[0] * e3[1] + e3[0] * e2[1])
-        + l3131 * (e3[0] * e1[1] + e1[0] * e3[1])
-    )
-    t12 = (
-        l1111 * e1[1] * e1[2]
-        + l2222 * e2[1] * e2[2]
-        + l3333 * e3[1] * e3[2]
-        + l1212 * (e1[1] * e2[2] + e2[1] * e1[2])
-        + l2323 * (e2[1] * e3[2] + e3[1] * e2[2])
-        + l3131 * (e3[1] * e1[2] + e1[1] * e3[2])
-    )
-    t20 = (
-        l1111 * e1[2] * e1[0]
-        + l2222 * e2[2] * e2[0]
-        + l3333 * e3[2] * e3[0]
-        + l1212 * (e1[2] * e2[0] + e2[2] * e1[0])
-        + l2323 * (e2[2] * e3[0] + e3[2] * e2[0])
-        + l3131 * (e3[2] * e1[0] + e1[2] * e3[0])
-    )
-
-    sol = np.array([[t00, t01, t20], [t01, t11, t12], [t20, t12, t22]])
-
-    return logSqrtC, sol
+    return log_sqrt(*Cpack), jvp(mtk_log_sqrt, Cpack, Hpack)[1]
 
 
 @custom_jvp
@@ -671,7 +677,8 @@ def sqrtm_dbp(A):
     SIAM, Philadelphia, PA, USA, 2008. ISBN 978-0-898716-46-7,
     """
     dim = A.shape[0]
-    tol = 0.5 * np.sqrt(dim) * np.finfo(np.dtype("float64")).eps
+    # must be reachable in the working precision, or all maxIters are used
+    tol = 0.5 * np.sqrt(dim) * np.finfo(A.dtype).eps
     maxIters = 32
     scaleTol = 0.01
 
@@ -694,7 +701,7 @@ def sqrtm_dbp(A):
 
         Y = X
         N = linalg.inv(M)
-        Iden = np.identity(dim)
+        Iden = np.identity(dim, dtype=A.dtype)
         X = 0.5 * X @ (Iden + N)
         M = 0.5 * (Iden + 0.5 * (M + N))
         error = np.linalg.norm(M - Iden, "fro")
@@ -704,9 +711,10 @@ def sqrtm_dbp(A):
 
     X0 = A
     M0 = A
-    error0 = np.finfo(np.dtype("float64")).max
+    error0 = np.asarray(np.finfo(A.dtype).max, dtype=A.dtype)
     k0 = 0
-    diff0 = 2.0 * scaleTol  # want to force scaling on first iteration
+    # want to force scaling on first iteration
+    diff0 = np.asarray(2.0 * scaleTol, dtype=A.dtype)
     loopData0 = (X0, M0, error0, k0, diff0)
 
     X, _, _, k, _ = while_loop(cond_f, body_f, loopData0)

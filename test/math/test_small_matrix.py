@@ -33,3 +33,29 @@ def test_det_gradient_of_singular_matrix():
 def test_not_square():
     with pytest.raises(AssertionError):
         small_matrix.det(jnp.zeros((2, 3)))
+
+
+def test_matmul():
+    from pancax.math import small_matrix
+    import jax
+    import jax.numpy as jnp
+    key_1, key_2 = jax.random.split(jax.random.PRNGKey(0))
+    for dtype in (jnp.float32, jnp.float64):
+        A = jax.random.normal(key_1, (10, 3, 3), dtype=dtype)
+        B = jax.random.normal(key_2, (10, 3, 3), dtype=dtype)
+        AB = jax.vmap(small_matrix.matmul)(A, B)
+        assert jnp.allclose(AB, A @ B, atol=1e-5)
+
+
+def test_sum_over_nodes():
+    from pancax.math import small_matrix
+    import jax
+    import jax.numpy as jnp
+    keys = jax.random.split(jax.random.PRNGKey(0), 3)
+    N = jax.random.normal(keys[0], (4, 8))
+    dN = jax.random.normal(keys[1], (4, 8, 3))
+    u = jax.random.normal(keys[2], (8, 2))
+    assert jnp.allclose(small_matrix.sum_over_nodes(N, u), N @ u)
+    assert jnp.allclose(
+        small_matrix.sum_over_nodes(dN, u), jnp.einsum("qni,nj->qij", dN, u)
+    )

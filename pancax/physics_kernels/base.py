@@ -1,11 +1,24 @@
 from abc import abstractmethod
 from jax import hessian, jacfwd, value_and_grad, vmap
 from pancax.fem import assemble_sparse_stiffness_matrix
+from pancax.math import small_matrix
 from typing import Callable, Dict
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as onp
+
+
+def _safe_norm(x):
+    """
+    Norm with a gradient of zero, not nan, for x = 0. E.g. the residual of an
+    undeformed body.
+    """
+    square = jnp.sum(x * x)
+    is_zero = square == 0.0
+    return jnp.where(
+        is_zero, 0.0, jnp.sqrt(jnp.where(is_zero, 1.0, square))
+    )
 
 
 def _output_names(var_name: str, var_type: str):
@@ -358,9 +371,9 @@ class BaseEnergyFormPhysics(BasePhysics):
         vs = fspace.shape_function_values(x)
         grad_vs = fspace.shape_function_gradients(x)
         JxWs = fspace.JxWs(x)
-        xs = vmap(lambda y: jnp.dot(y, x))(vs)
-        us = vmap(lambda y: jnp.dot(y, u))(vs)
-        grad_us = vmap(lambda y: (y.T @ u).T)(grad_vs)
+        xs = small_matrix.sum_over_nodes(vs, x)
+        us = small_matrix.sum_over_nodes(vs, u)
+        grad_us = small_matrix.sum_over_nodes(grad_vs, u).swapaxes(1, 2)
         return xs, us, grad_us, JxWs
 
         # xs, us, grad_us, JxWs = vmap(_vmap_func, in_axes=(0, 0))(xs, us)
@@ -405,7 +418,7 @@ class BaseEnergyFormPhysics(BasePhysics):
         (pi, state_new), f = self.potential_energy_and_internal_force(
             params, domain, t, us, state_old, dt, *args
         )
-        return (pi, state_new), jnp.linalg.norm(
+        return (pi, state_new), _safe_norm(
             f.ravel()[domain.dof_manager.unknownIndices]
         )
 
@@ -417,7 +430,7 @@ class BaseEnergyFormPhysics(BasePhysics):
         pi, f = self.potential_energy_and_internal_force(
             params, domain, t, us, state_old, dt, *other_args
         )
-        R = jnp.linalg.norm(f.ravel()[domain.dof_manager.unknownIndices])
+        R = _safe_norm(f.ravel()[domain.dof_manager.unknownIndices])
         reaction = jnp.sum(
             f[global_data.reaction_nodes, global_data.reaction_dof]
         )

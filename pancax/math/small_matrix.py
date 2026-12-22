@@ -67,6 +67,31 @@ def inv(A):
     return adj / det(A)[..., None, None]
 
 
+def matmul(A, B):
+    """
+    ``A @ B`` for 3x3 matrices in functions that are vmapped over many points
+
+    In double precision a batched ``@`` becomes a separate BLAS call on GPUs,
+    which is slow for small matrices and splits up the kernels around it.
+    Written elementwise it compiles into those kernels instead. In single
+    precision ``@`` is already compiled into them and is the faster option.
+    """
+    if jnp.result_type(A, B) != jnp.float64:
+        return A @ B
+    return sum(A[:, k, None] * B[None, k, :] for k in range(A.shape[1]))
+
+
+def sum_over_nodes(a, b):
+    """
+    ``sum_n a[q, n, ...] (x) b[n, :]``, e.g. to interpolate the nodal values
+    ``b`` with shape functions ``a``. Shape ``(nq, ..., b.shape[1])``
+
+    Elementwise for the same reason as ``matmul``, but here that is faster in
+    both precisions.
+    """
+    return sum(a[:, n, ..., None] * b[n] for n in range(b.shape[0]))
+
+
 def _minor(A, r0, r1, c0, c1):
     return A[..., r0, c0] * A[..., r1, c1] - A[..., r0, c1] * A[..., r1, c0]
 
