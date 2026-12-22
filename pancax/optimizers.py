@@ -1,9 +1,10 @@
 from typing import Any, Callable, Optional
 import equinox as eqx
 import jax
+import jax.flatten_util
 import jax.numpy as jnp
 import optax
-import optimistix as optx
+from jax.scipy.linalg import solve_triangular
 
 
 class OptimizerState(eqx.Module):
@@ -214,37 +215,108 @@ class Adam(AbstractOptimizer):
         )
 
 
+def lbfgs_direction(grad, dxs, dgs):
+    """
+    Product of the L-BFGS inverse Hessian with ``grad``, using the compact
+    representation of Byrd, Nocedal and Schnabel (1994), eqn. 3.1.
+
+    This matches the usual two-loop recursion, but needs a few matrix products
+    rather than a sequential loop over the history, which is slow on GPUs.
+
+    :param grad: gradient, shape (n,)
+    :param dxs: parameter differences, oldest first, shape (m, n). Unused
+        rows are zero and come first
+    :param dgs: gradient differences, same layout as ``dxs``
+    """
+    dx_dg = dxs @ dgs.T
+    curvature = jnp.diag(dx_dg)
+    used = curvature > 0.
+    # unit diagonal on unused rows, which keeps them out of the solves
+    R = jnp.triu(dx_dg) + jnp.diag(jnp.where(used, 0., 1.))
+
+    # initial inverse Hessian, or a first step of at most unit length
+    dg_sq = jnp.dot(dgs[-1], dgs[-1])
+    gamma = jnp.where(
+        used[-1],
+        curvature[-1] / jnp.where(used[-1], dg_sq, 1.),
+        1. / jnp.maximum(jnp.linalg.norm(grad), 1.)
+    )
+    a = solve_triangular(R, dxs @ grad)
+    dg_a = dgs.T @ a
+    b = solve_triangular(
+        R, curvature * a + gamma * (dgs @ (dg_a - grad)), trans=1
+    )
+    return gamma * (grad - dg_a) + dxs.T @ b
+
+
 class LBFGSOptState(eqx.Module):
-    solver_state: Any
+    """
+    :param linesearch_state: optax line search state
+    :param dxs: history of parameter differences, oldest first
+    :param dgs: history of gradient differences, oldest first
+    :param value: loss at the current parameters
+    :param grad: gradient at the current parameters
+    :param grad_norm_0: gradient norm at the first step
+    :param done: whether the gradient tolerance is met or the line search can
+        no longer make progress
+    """
+    linesearch_state: Any
+    dxs: Any
+    dgs: Any
+    value: Any
+    grad: Any
+    grad_norm_0: Any
     done: Any
-    result: Any
 
 
 class LBFGS(AbstractOptimizer):
-    options: Any
-    tags: Any
+    r"""
+    L-BFGS with a zoom line search satisfying the strong Wolfe conditions.
+
+    Each ``step`` is one full iteration, including its line search, so the
+    number of loss evaluations per step varies (it is usually one). The
+    returned loss is evaluated at the updated parameters.
+
+    The loss must be deterministic. The gradient found by the line search is
+    reused by the next step, so call ``init`` again if the parameters or the
+    extra arguments to ``step`` are changed between steps.
+
+    ``state.opt_state.done`` is set once
+    :math:`\|g\| \leq atol + rtol\|g_0\|` or when the line search can no longer
+    move the parameters. It is only a flag, and stepping further is allowed.
+
+    :param rtol: gradient tolerance relative to the first gradient
+    :param atol: absolute gradient tolerance
+    :param history_length: number of past steps used to approximate the
+        inverse Hessian
+    :param max_linesearch_steps: maximum loss evaluations per line search
+    """
+    atol: float
+    history_length: int
+    rtol: float
 
     def __init__(
         self,
         loss_function: Callable,
         has_aux: Optional[bool] = False,
         jit: Optional[bool] = True,
-        rtol: Optional[float] = 1.0e-3,
-        atol: Optional[float] = 1.0e-3,
-        options: Optional[dict[str, Any]] = None,
-        tags: Optional[frozenset] = None,
+        rtol: Optional[float] = 1.0e-6,
+        atol: Optional[float] = 1.0e-8,
+        history_length: Optional[int] = 50,
+        max_linesearch_steps: Optional[int] = 30
     ) -> None:
-        opt = optx.LBFGS(
-            rtol=rtol,
-            atol=atol,
+        opt = optax.scale_by_zoom_linesearch(
+            max_linesearch_steps=max_linesearch_steps,
+            initial_guess_strategy="one"
         )
-        self.options = {} if options is None else options
-        self.tags = frozenset() if tags is None else tags
+        self.atol = atol
+        self.history_length = history_length
+        self.rtol = rtol
         super().__init__(
             loss_function,
             opt,
             has_aux=has_aux,
-            jit=jit,
+            jit=jit
         )
 
     def init(
@@ -255,203 +327,128 @@ class LBFGS(AbstractOptimizer):
         if filter_spec is None:
             filter_spec = params.freeze_physics_normalization_filter()
 
-        is_ensemble = params.is_ensemble
+        def init_member(trainable_params):
+            # the first step fills in the values, since they need the loss
+            x, _ = jax.flatten_util.ravel_pytree(trainable_params)
+            history = jnp.zeros((self.history_length, x.size), x.dtype)
+            return LBFGSOptState(
+                linesearch_state=self.opt.init(x),
+                dxs=history,
+                dgs=history,
+                value=jnp.zeros((), x.dtype),
+                grad=jnp.zeros_like(x),
+                grad_norm_0=jnp.zeros((), x.dtype),
+                done=jnp.asarray(False)
+            )
 
-        opt_state = LBFGSOptState(
-            solver_state=None,
-            done=jnp.asarray(False),
-            result=None,
-        )
+        if params.is_ensemble:
+            init_member = jax.vmap(init_member)
 
         return OptimizerState(
-            opt_state=opt_state,
+            opt_state=init_member(self._trainable_params(params, filter_spec)),
             epoch=jnp.asarray(0),
             filter_spec=filter_spec,
-            is_ensemble=is_ensemble,
+            is_ensemble=params.is_ensemble,
         )
 
-    def _init_solver_state(
-        self,
-        trainable_params,
-        params,
-        filter_spec,
-        *args,
-    ):
-        objective_args = (params, filter_spec, args)
-        f_struct, aux_struct = eqx.filter_eval_shape(
-            self._objective,
-            trainable_params,
-            objective_args,
-        )
-        solver_state = self.opt.init(
-            self._objective,
-            trainable_params,
-            objective_args,
-            self.options,
-            f_struct,
-            aux_struct,
-            self.tags,
-        )
-        done, result = self.opt.terminate(
-            self._objective,
-            trainable_params,
-            objective_args,
-            self.options,
-            solver_state,
-            self.tags,
+    def _member_step(self, params, opt_state, filter_spec, epoch, *args):
+        """
+        One iteration for a single model
+        """
+        x, unravel = jax.flatten_util.ravel_pytree(
+            self._trainable_params(params, filter_spec)
         )
 
-        return LBFGSOptState(
-            solver_state=solver_state,
-            done=done,
-            result=result,
-        )
-
-    def _objective(self, trainable_params, args):
-        params, filter_spec, args = args
-        params = eqx.combine(trainable_params, params)
-        diff_params, static_params = eqx.partition(params, filter_spec)
-        return self.loss_function.filtered_loss(
-            diff_params, static_params, *args
-        )
-
-    def _single_step_old(self, params, state: OptimizerState, *args):
-        filter_spec = state.filter_spec
-
-        trainable_params = self._trainable_params(
-            params,
-            filter_spec,
-        )
-
-        lbfgs_state = state.opt_state
-
-        if lbfgs_state.solver_state is None:
-            lbfgs_state = self._init_solver_state(
-                trainable_params,
-                params,
-                filter_spec,
-                *args,
+        def objective(x):
+            diff_params, static_params = eqx.partition(
+                eqx.combine(unravel(x), params), filter_spec
+            )
+            return self.loss_function.filtered_loss(
+                diff_params, static_params, *args
             )
 
-        def objective(trainable_params_, objective_args):
-            params_, filter_spec_, loss_args_ = objective_args
+        def value_fn(x):
+            return objective(x)[0]
 
-            return self._loss_from_trainable_params(
-                trainable_params_,
-                params_,
-                filter_spec_,
-                *loss_args_,
-            )
+        def first_evaluation(x):
+            value, grad = jax.value_and_grad(value_fn)(x)
+            return value, grad, jnp.linalg.norm(grad)
 
-        objective_args = (
-            params,
-            filter_spec,
-            args,
+        # epoch is shared by an ensemble, so this stays a real branch in vmap
+        value, grad, grad_norm_0 = jax.lax.cond(
+            epoch == 0,
+            first_evaluation,
+            lambda _: (opt_state.value, opt_state.grad, opt_state.grad_norm_0),
+            x
         )
 
-        new_trainable_params, new_solver_state, _aux = self.opt.step(
-            objective,
-            trainable_params,
-            objective_args,
-            self.options,
-            lbfgs_state.solver_state,
-            self.tags,
+        # start over from steepest descent if round-off spoiled the history
+        dxs, dgs = opt_state.dxs, opt_state.dgs
+        direction = lbfgs_direction(grad, dxs, dgs)
+        # also false for NaNs
+        is_descent = jnp.dot(direction, grad) > 0.
+        dxs, dgs = jax.tree_util.tree_map(
+            lambda h: jnp.where(is_descent, h, 0.), (dxs, dgs)
+        )
+        direction = jnp.where(
+            is_descent, direction,
+            grad / jnp.maximum(jnp.linalg.norm(grad), 1.)
         )
 
-        new_params = eqx.combine(
-            new_trainable_params,
-            params,
+        dx, linesearch_state = self.opt.update(
+            -direction, opt_state.linesearch_state, x,
+            value=value, grad=grad, value_fn=value_fn
+        )
+        x = x + dx
+        new_grad = linesearch_state.grad
+
+        # only pairs with positive curvature keep the Hessian positive definite
+        dg = new_grad - grad
+        eps = jnp.finfo(x.dtype).eps
+        keep = jnp.dot(dx, dg) > eps * jnp.dot(dg, dg)
+        dxs, dgs = jax.tree_util.tree_map(
+            lambda h, d: jnp.where(
+                keep, jnp.concatenate((h[1:], d[None])), h
+            ),
+            (dxs, dgs), (dx, dg)
         )
 
-        new_objective_args = (
-            new_params,
-            filter_spec,
-            args,
+        converged = \
+            jnp.linalg.norm(new_grad) <= self.atol + self.rtol * grad_norm_0
+        opt_state = LBFGSOptState(
+            linesearch_state=linesearch_state,
+            dxs=dxs,
+            dgs=dgs,
+            value=linesearch_state.value,
+            grad=new_grad,
+            grad_norm_0=grad_norm_0,
+            done=converged | jnp.all(dx == 0.)
         )
+        return unravel(x), opt_state, objective(x)
 
-        done, result = self.opt.terminate(
-            objective,
-            new_trainable_params,
-            new_objective_args,
-            self.options,
-            new_solver_state,
-            self.tags,
-        )
-
-        new_lbfgs_state = LBFGSOptState(
-            solver_state=new_solver_state,
-            done=done,
-            result=result,
-        )
-
-        new_state = OptimizerState(
-            opt_state=new_lbfgs_state,
+    def _update(self, step, params, state: OptimizerState):
+        trainable_params, opt_state, loss = step(params, state.opt_state)
+        state = OptimizerState(
+            opt_state=opt_state,
             epoch=state.epoch + 1,
             filter_spec=state.filter_spec,
             is_ensemble=state.is_ensemble,
         )
-
-        loss = self._report_loss(
-            new_params,
-            filter_spec,
-            *args,
-        )
-
-        return new_params, new_state, loss
+        return eqx.combine(trainable_params, params), state, loss
 
     def _single_step(self, params, state: OptimizerState, *args):
-        filter_spec = state.filter_spec
-        lbfgs_state = state.opt_state
-        trainable_params = self._trainable_params(params, filter_spec)
-        if lbfgs_state.solver_state is None:
-            lbfgs_state = self._init_solver_state(
-                trainable_params, params,
-                filter_spec, *args
+        def step(params, opt_state):
+            return self._member_step(
+                params, opt_state, state.filter_spec, state.epoch, *args
             )
 
-        objective_args = (params, filter_spec, args)
-        trainable_params, solver_state, aux = self.opt.step(
-            self._objective,
-            trainable_params,
-            objective_args,
-            self.options,
-            lbfgs_state.solver_state,
-            self.tags
-        )
-        done, result = self.opt.terminate(
-            self._objective,
-            trainable_params,
-            objective_args,
-            self.options,
-            solver_state,
-            self.tags
-        )
-        lbfgs_state = LBFGSOptState(
-            solver_state=solver_state,
-            done=done,
-            result=result,
-        )
-        state = OptimizerState(
-            opt_state=lbfgs_state,
-            epoch=state.epoch + 1,
-            filter_spec=state.filter_spec,
-            is_ensemble=state.is_ensemble,
-        )
-        params = eqx.combine(trainable_params, params)
-        objective_args = (params, filter_spec, args)
-        loss = self._objective(trainable_params, objective_args)
-        return params, state, loss
-
-    def _multi_step(self, params, state: OptimizerState, n_steps, *args):
-        raise NotImplementedError(
-            "run is not implemented for LBFGS, whose state changes structure "
-            "on the first step. Call step in a loop instead."
-        )
+        return self._update(step, params, state)
 
     def _ensemble_step(self, params, state: OptimizerState, *args):
-        raise NotImplementedError(
-            "Per-ensemble LBFGS is not implemented here. "
-            "Optimistix LBFGS minimizes one scalar objective at a time, so "
-            "independent ensemble members need independently vmapped solver "
-            "states. The single-model path is implemented."
-        )
+        @eqx.filter_vmap
+        def step(params, opt_state):
+            return self._member_step(
+                params, opt_state, state.filter_spec, state.epoch, *args
+            )
+
+        return self._update(step, params, state)
