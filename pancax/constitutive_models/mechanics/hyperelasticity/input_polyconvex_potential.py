@@ -72,9 +72,7 @@ class InputPolyConvexPotential(HyperelasticModel):
         gate_key = args[0]
 
         # K = self.bulk_modulus
-        J = self.jacobian(grad_u)
-        I1_bar = self.I1_bar(grad_u)
-        I2_bar = self.I2_bar(grad_u)
+        J, _, I1_bar, I2_bar = self.distortional_invariants(grad_u)
         invariants = jnp.array([I1_bar, I2_bar, J])
 
         # gate_params = self.l0_regularization_gate(gate_key)

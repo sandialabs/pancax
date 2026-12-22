@@ -33,6 +33,23 @@ class MechanicsModel(ConstitutiveModel):
         I3 = self.I3(grad_u)
         return jnp.array([I1, I2, I3])
 
+    def distortional_invariants(
+        self, grad_u: Tensor
+    ) -> Tuple[Scalar, Scalar, Scalar, Scalar]:
+        """
+        Returns ``J, log(J), I1_bar, I2_bar``
+
+        Prefer this over separate calls to ``jacobian``, ``I1_bar``, etc. in
+        an energy. The compiler can merge repeated calls in the energy itself
+        but not in its derivatives. Any outputs that aren't used are free.
+        """
+        F = self.deformation_gradient(grad_u)
+        J = self.jacobian(grad_u)
+        log_J = jnp.log(J)
+        I1_bar = jnp.exp(-2.0 / 3.0 * log_J) * jnp.sum(F * F)
+        I2_bar = jnp.exp(-4.0 / 3.0 * log_J) * self.I2(grad_u)
+        return J, log_J, I1_bar, I2_bar
+
     def I1(self, grad_u: Tensor) -> Scalar:
         r"""
         Calculates the first invariant
@@ -44,7 +61,7 @@ class MechanicsModel(ConstitutiveModel):
         $$
         """
         F = self.deformation_gradient(grad_u)
-        I1 = jnp.trace(F @ F.T)
+        I1 = jnp.sum(F * F)
         return I1
 
     def I1_bar(self, grad_u: Tensor) -> Scalar:
@@ -57,27 +74,17 @@ class MechanicsModel(ConstitutiveModel):
         \bar{I}_1 = J^{-2/3}tr\left(\mathbf{F}^T\mathbf{F}\right)
         $$
         """
-        F = self.deformation_gradient(grad_u)
-        I1 = jnp.trace(F @ F.T)
-        J = self.jacobian(grad_u)
-        return jnp.power(J, -2.0 / 3.0) * I1
+        return self.distortional_invariants(grad_u)[2]
 
     def I2(self, grad_u: Tensor) -> Scalar:
         F = self.deformation_gradient(grad_u)
-        C = F.T @ F
-        C2 = C @ C
+        C = small_matrix.matmul(F.T, F)
         I1 = jnp.trace(C)
-        I2 = 0.5 * (I1**2 - jnp.trace(C2))
-        return I2
+        # tr(C C) = C : C since C is symmetric
+        return 0.5 * (I1**2 - jnp.sum(C * C))
 
     def I2_bar(self, grad_u: Tensor) -> Scalar:
-        F = self.deformation_gradient(grad_u)
-        C = F.T @ F
-        C2 = C @ C
-        I1 = jnp.trace(C)
-        I2 = 0.5 * (I1**2 - jnp.trace(C2))
-        J = self.jacobian(grad_u)
-        return jnp.power(J, -4.0 / 3.0) * I2
+        return self.distortional_invariants(grad_u)[3]
 
     def I3(self, grad_u: Tensor) -> Scalar:
         J = self.jacobian(grad_u)
@@ -106,7 +113,7 @@ class MechanicsModel(ConstitutiveModel):
 
     def log_strain(self, grad_u: Tensor) -> Tensor:
         F = self.deformation_gradient(grad_u)
-        C = F.T @ F
+        C = small_matrix.matmul(F.T, F)
         return tensor_math.mtk_log_sqrt(C)
 
     def pk1_stress(

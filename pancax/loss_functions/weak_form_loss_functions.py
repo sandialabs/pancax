@@ -46,27 +46,26 @@ class EnergyLoss(PhysicsLossFunction):
 
     def path_dependent_call(self, params, problem, *args):
         state_old = self.state_variable_init(problem)
-        dt = problem.times[1] - problem.times[0]
         pi = 0.0
 
         # time step 0 is the initial condition
         us = self.field_values(params, problem, problem.times[1:])
 
         def body(n, carry):
-            pi, state_old, dt = carry
+            pi, state_old = carry
             t = problem.times[n]
+            dt = problem.times[n] - problem.times[n - 1]
             pi_t, state_new = self.load_step(
                 params, problem, t, us[n - 1], dt, state_old, *args
             )
             pi = pi + pi_t
             state_old = state_new
-            dt = problem.times[n] - problem.times[n - 1]
-            carry = pi, state_old, dt
+            carry = pi, state_old
             return carry
 
-        pi, state_old, dt = self.path_dependent_loop(
+        pi, state_old = self.path_dependent_loop(
             body, 1, len(problem.times),
-            pi, state_old, dt,
+            pi, state_old,
             use_fori_loop=self.use_fori_loop
         )
 
@@ -152,7 +151,6 @@ class EnergyAndResidualLoss(PhysicsLossFunction):
 
     def path_dependent_call(self, params, problem):
         state_old = self.state_variable_init(problem)
-        dt = problem.times[1] - problem.times[0]
         pi = 0.0
         R = 0.0
 
@@ -160,16 +158,16 @@ class EnergyAndResidualLoss(PhysicsLossFunction):
         us = self.field_values(params, problem, problem.times[1:])
 
         def body(n, carry):
-            pi, state_old, dt, R = carry
+            pi, state_old, R = carry
             t = problem.times[n]
+            dt = problem.times[n] - problem.times[n - 1]
             (pi_t, state_new), R_t = self.load_step(
                 params, problem, t, us[n - 1], dt, state_old
             )
             pi = pi + pi_t
             R = R + R_t
             state_old = state_new
-            dt = problem.times[n] - problem.times[n - 1]
-            carry = pi, state_old, dt, R
+            carry = pi, state_old, R
             return carry
 
         if self.use_fori_loop:
@@ -177,16 +175,16 @@ class EnergyAndResidualLoss(PhysicsLossFunction):
                 return body(n, carry)
 
             # starting at 1 assuming time step 0 is initial condition
-            pi, state_old, dt, R = jax.lax.fori_loop(
-                1, len(problem.times), fori_loop_body, (pi, state_old, dt, R)
+            pi, state_old, R = jax.lax.fori_loop(
+                1, len(problem.times), fori_loop_body, (pi, state_old, R)
             )
         else:
             def scan_body(carry, n):
                 return body(n, carry), None
 
-            (pi, state_old, dt, R), _ = jax.lax.scan(
+            (pi, state_old, R), _ = jax.lax.scan(
                 scan_body,
-                (pi, state_old, dt, R),
+                (pi, state_old, R),
                 jnp.arange(1, len(problem.times))
             )
 
@@ -247,7 +245,6 @@ class EnergyResidualAndReactionLoss(PhysicsLossFunction):
 
     def path_dependent_call(self, params, problem, *args):
         state_old = self.state_variable_init(problem)
-        dt = problem.times[1] - problem.times[0]
         pi = 0.0
         R = 0.0
         reaction = 0.0
@@ -256,8 +253,9 @@ class EnergyResidualAndReactionLoss(PhysicsLossFunction):
         us = self.field_values(params, problem, problem.times[1:])
 
         def body(n, carry):
-            pi, state_old, dt, R, reaction = carry
+            pi, state_old, R, reaction = carry
             t = problem.times[n]
+            dt = problem.times[n] - problem.times[n - 1]
             (pi_t, state_new), R_t, reaction_t = self.load_step(
                 params, problem, t, us[n - 1], dt, state_old, *args
             )
@@ -266,13 +264,12 @@ class EnergyResidualAndReactionLoss(PhysicsLossFunction):
             reaction = reaction + \
                 jnp.square(reaction_t - problem.global_data.outputs[n])
             state_old = state_new
-            dt = problem.times[n] - problem.times[n - 1]
-            carry = pi, state_old, dt, R, reaction
+            carry = pi, state_old, R, reaction
             return carry
 
-        pi, state_old, dt, R, reaction = self.path_dependent_loop(
+        pi, state_old, R, reaction = self.path_dependent_loop(
             body, 1, len(problem.times),
-            pi, state_old, dt, R, reaction,
+            pi, state_old, R, reaction,
             use_fori_loop=self.use_fori_loop
         )
 

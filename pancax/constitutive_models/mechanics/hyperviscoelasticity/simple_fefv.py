@@ -4,7 +4,6 @@ from .base import PronySeries, ShiftFactorModel
 from jax import vmap
 from ....math import small_matrix, tensor_math
 import equinox as eqx
-import jax
 import jax.numpy as jnp
 
 
@@ -86,12 +85,23 @@ class SimpleFeFv(HyperViscoElastic):
     def non_equilibrium_branch(self, grad_u, Fv_old, dt, G, tau, a_T):
         tau = a_T * tau
         F = self.deformation_gradient(grad_u)
-        Fe_trial = F @ small_matrix.inv(Fv_old)
-        Ee_trial = tensor_math.mtk_log_sqrt(Fe_trial.T @ Fe_trial)
-        delta_Ev = self.state_increment(Ee_trial, G, tau, dt)
+        Fe_trial = small_matrix.matmul(F, small_matrix.inv(Fv_old))
+        Ce_trial = small_matrix.matmul(Fe_trial.T, Fe_trial)
+        # The viscous strain increment is delta_Ev = c * dev(Ee_trial), so it
+        # has the eigenvectors of Ce_trial and its exponential is
+        # expm(delta_Ev) = exp(-c * tr(Ee_trial) / 3) * Ce_trial^(c / 2).
+        # This is far cheaper than a general matrix exponential.
+        c = self.flow_fraction(tau, dt)
+        Ee_trial, Ce_trial_pow = tensor_math.mtk_log_sqrt_and_pow(
+            Ce_trial, 0.5 * c
+        )
+        Ee_trial_dev = tensor_math.dev(Ee_trial)
+        delta_Ev = c * Ee_trial_dev
+        exp_delta_Ev = jnp.exp(-c * jnp.trace(Ee_trial) / 3.0) * Ce_trial_pow
         Ee = Ee_trial - delta_Ev
-        Dv = delta_Ev / dt
-        Fv_new = jax.scipy.linalg.expm(delta_Ev) @ Fv_old
+        # delta_Ev / dt, but also valid for dt = 0
+        Dv = Ee_trial_dev / (tau + dt)
+        Fv_new = small_matrix.matmul(exp_delta_Ev, Fv_old)
         psi_neq = G * tensor_math.norm_of_deviator_squared(Ee)
         d = self.dissipation(Dv, G, tau)
         return psi_neq + d, Fv_new
@@ -101,8 +111,13 @@ class SimpleFeFv(HyperViscoElastic):
     def num_state_variables(self):
         return self.num_prony_terms() * 9
 
-    # operates on a singel prony branch
+    # operates on a single prony branch
+    def flow_fraction(self, tau, dt):
+        """
+        Fraction of the trial deviatoric elastic strain that flows over the
+        time step, from a backward Euler update
+        """
+        return (dt / tau) / (1.0 + dt / tau)
+
     def state_increment(self, Ee_trial, G, tau, dt):
-        Ee_trial_dev = tensor_math.dev(Ee_trial)
-        integration_factor = 1.0 / (1.0 + dt / tau)
-        return dt * integration_factor * Ee_trial_dev / tau
+        return self.flow_fraction(tau, dt) * tensor_math.dev(Ee_trial)

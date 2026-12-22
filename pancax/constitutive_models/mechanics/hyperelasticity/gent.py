@@ -24,8 +24,7 @@ class Gent(HyperelasticModel):
         K, G, Jm = self.bulk_modulus, self.shear_modulus, self.Jm_parameter
 
         # kinematics
-        J = self.jacobian(grad_u)
-        I_1_bar = self.I1_bar(grad_u)
+        J, log_J, I_1_bar, _ = self.distortional_invariants(grad_u)
 
         # guard rail
         check_value = I_1_bar > Jm + 3.0 - 0.001
@@ -34,6 +33,6 @@ class Gent(HyperelasticModel):
         )
 
         # constitutive
-        W_vol = 0.5 * K * (0.5 * (J**2 - 1) - jnp.log(J))
+        W_vol = 0.5 * K * (0.5 * (J**2 - 1) - log_J)
         W_dev = -0.5 * G * Jm * jnp.log(1.0 - ((I_1_bar - 3.0) / Jm))
         return W_vol + W_dev, state_old
