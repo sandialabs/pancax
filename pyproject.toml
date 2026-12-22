@@ -1,6 +1,7 @@
 [project]
 name = 'pancax'
 version = '0.0.16'
+requires-python = '>=3.12'
 authors = [
   {name = 'Craig M. Hamel, email = <chamel@sandia.gov>'}
 ]
@@ -16,14 +17,14 @@ dependencies = [
 [project.optional-dependencies]
 cpu = [
   'equinox~=0.13',
-  'jax~=0.10.2',
+  'jax~=0.12.1',
   'jaxtyping',
   'optax',
   'optimistix'
 ]
 cuda = [
   'equinox~=0.13',
-  'jax[cuda12]~=0.10.2',
+  'jax[cuda12]~=0.12.1',
   'jaxtyping',
   'optax',
   'optimistix'
@@ -39,11 +40,22 @@ dev = [
   'sphinxcontrib-bibtex',
   'sphinxcontrib-napoleon'
 ]
+# ROCm wheels bundle ROCm itself, so no system ROCm install is needed.
+# `rocm` has kernels for every supported AMD GPU (~6.5 GB download),
+# `rocm-gfx1100` only those for Radeon RX 7900 series cards (~0.7 GB).
 rocm = [
   'equinox~=0.13',
-  'jax[rocm]~=0.5',
+  'jax[rocm7]~=0.12.1',
   'jaxtyping',
-  'optax'
+  'optax',
+  'optimistix'
+]
+rocm-gfx1100 = [
+  'equinox~=0.13',
+  'jax[rocm7-device-gfx1100]~=0.12.1',
+  'jaxtyping',
+  'optax',
+  'optimistix'
 ]
 viz = [
   'pyvista'
@@ -69,3 +81,83 @@ exclude_lines = [
   "def __repr__",
   "pass"
 ]
+
+[tool.uv]
+# These are transitive dependencies of jax[rocm7]. uv only applies
+# [tool.uv.sources] to packages named in this file, so list them here to have
+# them fetched from AMD's index (PyPI only has a placeholder `rocm` package).
+constraint-dependencies = [
+  'rocm>=7.14,<8',
+  'rocm-sdk-core>=7.14,<8',
+  'rocm-sdk-libraries>=7.14,<8',
+  'rocm-sdk-device-gfx908>=7.14,<8',
+  'rocm-sdk-device-gfx90a>=7.14,<8',
+  'rocm-sdk-device-gfx942>=7.14,<8',
+  'rocm-sdk-device-gfx950>=7.14,<8',
+  'rocm-sdk-device-gfx1010>=7.14,<8',
+  'rocm-sdk-device-gfx1011>=7.14,<8',
+  'rocm-sdk-device-gfx1012>=7.14,<8',
+  'rocm-sdk-device-gfx1030>=7.14,<8',
+  'rocm-sdk-device-gfx1031>=7.14,<8',
+  'rocm-sdk-device-gfx1032>=7.14,<8',
+  'rocm-sdk-device-gfx1033>=7.14,<8',
+  'rocm-sdk-device-gfx1034>=7.14,<8',
+  'rocm-sdk-device-gfx1035>=7.14,<8',
+  'rocm-sdk-device-gfx1036>=7.14,<8',
+  'rocm-sdk-device-gfx1100>=7.14,<8',
+  'rocm-sdk-device-gfx1101>=7.14,<8',
+  'rocm-sdk-device-gfx1102>=7.14,<8',
+  'rocm-sdk-device-gfx1103>=7.14,<8',
+  'rocm-sdk-device-gfx1150>=7.14,<8',
+  'rocm-sdk-device-gfx1151>=7.14,<8',
+  'rocm-sdk-device-gfx1152>=7.14,<8',
+  'rocm-sdk-device-gfx1153>=7.14,<8',
+  'rocm-sdk-device-gfx1200>=7.14,<8',
+  'rocm-sdk-device-gfx1201>=7.14,<8',
+  'rocm-sdk-device-gfx1250>=7.14,<8'
+]
+conflicts = [
+  [
+    { extra = "cpu" },
+    { extra = "cuda" },
+    { extra = "rocm" },
+    { extra = "rocm-gfx1100" },
+  ],
+]
+
+# `explicit` keeps this index from being used for anything not pinned below. It
+# also hosts packages like numpy, and returns 403 for ones it does not have.
+[[tool.uv.index]]
+name = "amd-rocm"
+url = "https://repo.amd.com/rocm/whl-multi-arch/"
+explicit = true
+
+[tool.uv.sources]
+rocm = { index = "amd-rocm" }
+rocm-sdk-core = { index = "amd-rocm" }
+rocm-sdk-libraries = { index = "amd-rocm" }
+rocm-sdk-device-gfx908 = { index = "amd-rocm" }
+rocm-sdk-device-gfx90a = { index = "amd-rocm" }
+rocm-sdk-device-gfx942 = { index = "amd-rocm" }
+rocm-sdk-device-gfx950 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1010 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1011 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1012 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1030 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1031 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1032 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1033 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1034 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1035 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1036 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1100 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1101 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1102 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1103 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1150 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1151 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1152 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1153 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1200 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1201 = { index = "amd-rocm" }
+rocm-sdk-device-gfx1250 = { index = "amd-rocm" }

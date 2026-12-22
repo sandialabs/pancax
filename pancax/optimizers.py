@@ -1,5 +1,6 @@
 from typing import Any, Callable, Optional
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import optax
 import optimistix as optx
@@ -20,6 +21,7 @@ class AbstractOptimizer(eqx.Module):
     jit: bool
     ensemble_step: any
     single_step: any
+    multi_step: any
 
     def __init__(
         self,
@@ -37,9 +39,11 @@ class AbstractOptimizer(eqx.Module):
         if self.jit:
             self.ensemble_step = eqx.filter_jit(self._ensemble_step)
             self.single_step = eqx.filter_jit(self._single_step)
+            self.multi_step = eqx.filter_jit(self._multi_step)
         else:
             self.ensemble_step = self._ensemble_step
             self.single_step = self._single_step
+            self.multi_step = self._multi_step
 
     def init(
         self,
@@ -67,12 +71,42 @@ class AbstractOptimizer(eqx.Module):
         else:
             return self.single_step(params, state, *args)
 
+    def run(self, params, state: OptimizerState, n_steps: int, *args):
+        """
+        Take ``n_steps`` optimizer steps in a single compiled loop.
+
+        Equivalent to calling ``step`` ``n_steps`` times, but without
+        returning to Python in between, which is faster when steps are
+        cheap. Each distinct ``n_steps`` triggers a new compilation.
+
+        :param n_steps: number of steps to take, at least 1
+        :return: params, state, and the ``step`` losses stacked along a new
+            leading axis of length ``n_steps``
+        """
+        if n_steps < 1:
+            raise ValueError(f"n_steps must be at least 1, got {n_steps}")
+        return self.multi_step(params, state, n_steps, *args)
+
     @staticmethod
     def _trainable_params(params, filter_spec):
         return eqx.filter(
             eqx.filter(params, filter_spec),
             eqx.is_inexact_array,
         )
+
+    def _multi_step(self, params, state: OptimizerState, n_steps, *args):
+        step = self._ensemble_step if state.is_ensemble \
+            else self._single_step
+        dynamic, static = eqx.partition((params, state), eqx.is_array)
+
+        def body(dynamic, _):
+            params, state = eqx.combine(dynamic, static)
+            params, state, loss = step(params, state, *args)
+            return eqx.filter((params, state), eqx.is_array), loss
+
+        dynamic, losses = jax.lax.scan(body, dynamic, None, length=n_steps)
+        params, state = eqx.combine(dynamic, static)
+        return params, state, losses
 
     def _single_step(self, params, state: OptimizerState, *args):
         filter_spec = state.filter_spec
@@ -407,6 +441,12 @@ class LBFGS(AbstractOptimizer):
         objective_args = (params, filter_spec, args)
         loss = self._objective(trainable_params, objective_args)
         return params, state, loss
+
+    def _multi_step(self, params, state: OptimizerState, n_steps, *args):
+        raise NotImplementedError(
+            "run is not implemented for LBFGS, whose state changes structure "
+            "on the first step. Call step in a loop instead."
+        )
 
     def _ensemble_step(self, params, state: OptimizerState, *args):
         raise NotImplementedError(

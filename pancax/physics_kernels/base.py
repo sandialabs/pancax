@@ -249,6 +249,45 @@ class BasePhysics(eqx.Module):
         in_axes = (None, 0, None) + len(args) * (None,)
         return vmap(self.field_values, in_axes=in_axes)(field, xs, t, *args)
 
+    def vmap_field_values_in_time(
+        self, field, xs, ts, *args, chunk_size: int = 512
+    ):
+        """
+        Field values at every point in ``xs`` for every time in ``ts``.
+
+        Equivalent to a ``vmap`` of ``vmap_field_values`` over time, but
+        faster to differentiate with respect to the network. The gradient of
+        a weight matrix is a product with small outer dimensions, contracted
+        over all points and times, which BLAS libraries parallelize poorly.
+        Giving each chunk of points its own copy of the weights turns this
+        into a batch of short products that are summed at the end.
+
+        :param chunk_size: number of evaluations per copy of the weights
+        :return: array of shape ``(len(ts), len(xs), n_dofs)``
+        """
+        nt, nx = len(ts), len(xs)
+        n = nt * nx
+        chunk_size = min(chunk_size, n)
+        n_chunks = -(-n // chunk_size)
+
+        # indices of each evaluation, with the last chunk padded by repeats
+        ids = jnp.minimum(jnp.arange(n_chunks * chunk_size), n - 1)
+        ids = ids.reshape((n_chunks, chunk_size))
+        weights, static = eqx.partition(field, eqx.is_inexact_array)
+        weights = jax.tree_util.tree_map(
+            lambda w: jnp.broadcast_to(w, (n_chunks,) + w.shape), weights
+        )
+
+        def chunk_values(weights, ids):
+            field = eqx.combine(weights, static)
+            return vmap(
+                lambda x, t: self.field_values(field, x, t, *args)
+            )(xs[ids % nx], ts[ids // nx])
+
+        us = vmap(chunk_values)(weights, ids)
+        us = us.reshape((n_chunks * chunk_size,) + us.shape[2:])
+        return us[:n].reshape((nt, nx) + us.shape[1:])
+
     def vmap_field_gradients(self, field, xs, t, *args):
         in_axes = (None, 0, None) + len(args) * (None,)
         return vmap(self.field_gradients, in_axes=in_axes)(field, xs, t, *args)

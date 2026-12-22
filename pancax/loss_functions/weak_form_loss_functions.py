@@ -37,9 +37,8 @@ class EnergyLoss(PhysicsLossFunction):
         else:
             return self.path_independent_call(params, problem, *args)
 
-    def load_step(self, params, problem, t, dt, state_old, *args):
+    def load_step(self, params, problem, t, us, dt, state_old, *args):
         field, physics, state = params
-        us = physics.vmap_field_values(field, problem.coords, t)
         pi, state_new = physics.potential_energy(
             physics, problem.domain, t, us, state_old, dt, *args
         )
@@ -50,11 +49,14 @@ class EnergyLoss(PhysicsLossFunction):
         dt = problem.times[1] - problem.times[0]
         pi = 0.0
 
+        # time step 0 is the initial condition
+        us = self.field_values(params, problem, problem.times[1:])
+
         def body(n, carry):
             pi, state_old, dt = carry
             t = problem.times[n]
             pi_t, state_new = self.load_step(
-                params, problem, t, dt, state_old, *args
+                params, problem, t, us[n - 1], dt, state_old, *args
             )
             pi = pi + pi_t
             state_old = state_new
@@ -74,14 +76,14 @@ class EnergyLoss(PhysicsLossFunction):
     def path_independent_call(self, params, problem, *args):
         state_old = self.state_variable_init(problem)
         dt = problem.times[1] - problem.times[0]
-        in_axes = (None, None, 0, None, None) + len(args) * (None,)
+        us = self.field_values(params, problem, problem.times)
+        in_axes = (None, None, 0, 0, None, None) + len(args) * (None,)
 
         energies, state_news = vmap(
             self.load_step,
-            # in_axes=(None, None, 0, None, None)
             in_axes=in_axes
         )(
-            params, problem, problem.times, dt, state_old
+            params, problem, problem.times, us, dt, state_old, *args
         )
         energy = jnp.sum(energies)
         loss = energy
@@ -146,7 +148,7 @@ class EnergyAndResidualLoss(PhysicsLossFunction):
         if self.is_path_dependent:
             assert False
         else:
-            self.path_independent_call(params, problem)
+            return self.path_independent_call(params, problem)
 
     def path_dependent_call(self, params, problem):
         state_old = self.state_variable_init(problem)
@@ -154,11 +156,15 @@ class EnergyAndResidualLoss(PhysicsLossFunction):
         pi = 0.0
         R = 0.0
 
+        # time step 0 is the initial condition
+        us = self.field_values(params, problem, problem.times[1:])
+
         def body(n, carry):
             pi, state_old, dt, R = carry
             t = problem.times[n]
-            (pi_t, state_new), R_t = \
-                self.load_step(params, problem, t, dt, state_old)
+            (pi_t, state_new), R_t = self.load_step(
+                params, problem, t, us[n - 1], dt, state_old
+            )
             pi = pi + pi_t
             R = R + R_t
             state_old = state_new
@@ -194,19 +200,19 @@ class EnergyAndResidualLoss(PhysicsLossFunction):
     def path_independent_call(self, params, problem):
         state_old = self.state_variable_init(problem)
         dt = problem.times[1] - problem.times[0]
+        us = self.field_values(params, problem, problem.times)
         (pis, state_new), Rs = vmap(
             self.load_step,
-            in_axes=(None, None, 0, None, None))(
-            params, problem, problem.times, dt, state_old
+            in_axes=(None, None, 0, 0, None, None))(
+            params, problem, problem.times, us, dt, state_old
         )
         # pi, R = jnp.sum(pis), jnp.sum(Rs)
         pi, R = jnp.sum(pis), jnp.mean(Rs)
         loss = self.energy_weight * pi + self.residual_weight * R
         return loss, dict(energy=pi, residual=R)
 
-    def load_step(self, params, problem, t, dt, state_old):
+    def load_step(self, params, problem, t, us, dt, state_old):
         field, physics, state = params
-        us = physics.vmap_field_values(field, problem.coords, t)
         return physics.potential_energy_and_residual(
             params, problem.domain, t, us, state_old, dt
         )
@@ -246,11 +252,15 @@ class EnergyResidualAndReactionLoss(PhysicsLossFunction):
         R = 0.0
         reaction = 0.0
 
+        # time step 0 is the initial condition
+        us = self.field_values(params, problem, problem.times[1:])
+
         def body(n, carry):
             pi, state_old, dt, R, reaction = carry
             t = problem.times[n]
-            (pi_t, state_new), R_t, reaction_t = \
-                self.load_step(params, problem, t, dt, state_old, *args)
+            (pi_t, state_new), R_t, reaction_t = self.load_step(
+                params, problem, t, us[n - 1], dt, state_old, *args
+            )
             pi = pi + pi_t
             R = R + R_t
             reaction = reaction + \
@@ -278,13 +288,13 @@ class EnergyResidualAndReactionLoss(PhysicsLossFunction):
     def path_independent_call(self, params, problem, *args):
         state_old = self.state_variable_init(problem)
         dt = problem.times[1] - problem.times[0]
-        in_axes = (None, None, 0, None, None) + len(args) * (None,)
+        us = self.field_values(params, problem, problem.times)
+        in_axes = (None, None, 0, 0, None, None) + len(args) * (None,)
         (pis, states_new), Rs, reactions = vmap(
             self.load_step,
-            # in_axes=(None, None, 0, None, None))(
             in_axes=in_axes
         )(
-            params, problem, problem.times, dt, state_old, *args
+            params, problem, problem.times, us, dt, state_old, *args
         )
         pi, R = jnp.sum(pis), jnp.sum(Rs) / len(problem.times)
         reaction_loss = \
@@ -299,9 +309,8 @@ class EnergyResidualAndReactionLoss(PhysicsLossFunction):
             global_data_loss=reaction_loss, reactions=reactions
         )
 
-    def load_step(self, params, problem, t, dt, state_old, *args):
+    def load_step(self, params, problem, t, us, dt, state_old, *args):
         field, physics, state = params
-        us = physics.vmap_field_values(field, problem.coords, t)
         return physics.potential_energy_residual_and_reaction_force(
             params, problem.domain, t, us, state_old, dt,
             problem.global_data, *args

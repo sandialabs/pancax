@@ -51,6 +51,13 @@ class PhysicsLossFunction(BaseLossFunction):
     def load_step(self, params, domain, t):
         pass
 
+    def field_values(self, params, problem, times):
+        """
+        Field values at all nodes for each of the given times
+        """
+        field, physics, _ = params
+        return physics.vmap_field_values_in_time(field, problem.coords, times)
+
     def path_dependent_loop(
         self, func, start, end, *args,
         use_fori_loop: Optional[bool] = False

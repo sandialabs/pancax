@@ -1,3 +1,5 @@
+# Single precision is enough for this problem and is much faster:
+#   pancax -i example_incompressible_3d.py -p single -v
 from pancax import *
 
 ##################
@@ -32,12 +34,12 @@ physics = SolidMechanics(model, formulation)
 ics = [
 ]
 dirichlet_bcs = [
-  DirichletBC('nset_3', 0),
-  DirichletBC('nset_3', 1),
-  DirichletBC('nset_3', 2),
-  DirichletBC('nset_5', 0),
-  DirichletBC('nset_5', 1),
-  DirichletBC('nset_5', 2)
+  DirichletBC(component=0, nset_name="nset_3", sset_name="sset_3"),
+  DirichletBC(component=1, nset_name="nset_3", sset_name="sset_3"),
+  DirichletBC(component=2, nset_name="nset_3", sset_name="sset_3"),
+  DirichletBC(component=0, nset_name="nset_5", sset_name="sset_5"),
+  DirichletBC(component=1, nset_name="nset_5", sset_name="sset_5"),
+  DirichletBC(component=2, nset_name="nset_5", sset_name="sset_5")
 ]
 neumann_bcs = [
 ]
@@ -61,12 +63,11 @@ params = Parameters(
 # train network
 ##################
 opt = Adam(loss_function, learning_rate=1.0e-3, has_aux=True, clip_gradients=False)
-opt, opt_st = opt.init(params)
-for epoch in range(25000):
-  params, opt_st, loss = opt.step(params, opt_st, problem)
-  if epoch % 100 == 0:
-    print(epoch, flush=True)
-    print(loss, flush=True)
+opt_st = opt.init(params)
+for epoch in range(0, 5000, 100):
+  params, opt_st, losses = opt.run(params, opt_st, 100, problem)
+  loss, aux = losses
+  print(epoch + 100, loss[-1], flush=True)
 
 ##################
 # post-processing
