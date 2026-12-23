@@ -1,6 +1,8 @@
 from pancax import Adam, DirichletBC, EnergyAndResidualLoss, EnergyLoss
 from pancax import ForwardProblem, LBFGS, NeoHookean, Parameters
 from pancax import PlaneStrain, SolidMechanics, VariationalDomain
+from pancax.loss_functions.base_loss_function import BaseLossFunction
+from pancax.optimizers import lbfgs_direction
 from pathlib import Path
 import equinox as eqx
 import jax
@@ -57,9 +59,95 @@ def test_run_bad_inputs(problem):
     opt = Adam(EnergyLoss(), learning_rate=1.e-3, has_aux=True)
     with pytest.raises(ValueError):
         opt.run(params, opt.init(params), 0, problem)
+
+
+@pytest.mark.parametrize("n_ensemble", [None, 2])
+def test_lbfgs_decreases_loss(problem, n_ensemble):
+    key = jax.random.PRNGKey(0)
+    if n_ensemble is not None:
+        key = jax.random.split(key, n_ensemble)
+    params = make_params(problem, key)
     opt = LBFGS(EnergyLoss(), has_aux=True)
-    with pytest.raises(NotImplementedError):
-        opt.run(params, opt.init(params), 2, problem)
+    p, st = params, opt.init(params)
+    losses = []
+    for _ in range(10):
+        p, st, (loss, aux) = opt.step(p, st, problem)
+        losses.append(loss)
+    losses = jnp.stack(losses)
+
+    # every step is an accepted step
+    assert jnp.all(jnp.diff(losses, axis=0) < 0.)
+    assert jnp.allclose(st.opt_state.value, losses[-1])
+    assert aux["energy"].shape == losses[-1].shape
+
+    _, st_run, (losses_run, _) = opt.run(params, opt.init(params), 10, problem)
+    assert jnp.allclose(losses, losses_run, rtol=1.e-6)
+    assert st_run.epoch == 10
+
+
+def test_lbfgs_ensemble_matches_single(problem):
+    keys = jax.random.split(jax.random.PRNGKey(0), 2)
+    opt = LBFGS(EnergyLoss(), has_aux=True)
+    params = make_params(problem, keys)
+    _, _, (losses, _) = opt.run(params, opt.init(params), 5, problem)
+    for n, key in enumerate(keys):
+        params = make_params(problem, key)
+        _, _, (loss, _) = opt.run(params, opt.init(params), 5, problem)
+        assert jnp.allclose(loss, losses[:, n], rtol=1.e-6)
+
+
+# history partly filled, and full
+@pytest.mark.parametrize("n_pairs", [0, 1, 3, 6])
+def test_lbfgs_direction(n_pairs):
+    m, n = 6, 10
+    keys = jax.random.split(jax.random.PRNGKey(1), 3)
+    A = jax.random.normal(keys[0], (n, n))
+    A = A @ A.T + jnp.eye(n)
+    g = jax.random.normal(keys[1], (n,))
+    dxs = jax.random.normal(keys[2], (m, n)).at[:m - n_pairs].set(0.)
+    dgs = dxs @ A
+
+    # dense BFGS updates of the inverse Hessian
+    if n_pairs == 0:
+        H = jnp.eye(n) / jnp.maximum(jnp.linalg.norm(g), 1.)
+    else:
+        H = jnp.eye(n) * (dxs[-1] @ dgs[-1]) / (dgs[-1] @ dgs[-1])
+    for s, y in zip(dxs[m - n_pairs:], dgs[m - n_pairs:]):
+        V = jnp.eye(n) - jnp.outer(y, s) / (s @ y)
+        H = V.T @ H @ V + jnp.outer(s, s) / (s @ y)
+
+    assert jnp.allclose(lbfgs_direction(g, dxs, dgs), H @ g, rtol=1.e-9)
+
+
+def test_lbfgs_rosenbrock():
+    class Params(eqx.Module):
+        x: jax.Array
+        frozen: jax.Array
+        is_ensemble: bool = False
+
+    class Rosenbrock(BaseLossFunction):
+        def __call__(self, params, a):
+            x, y = params.x
+            loss = (a - x)**2 + 100. * (y - x**2)**2 + params.frozen**2
+            return loss, dict(x=x)
+
+    params = Params(jnp.array([-1.2, 1.]), jnp.array(2.))
+    filter_spec = Params(True, False, False)
+    opt = LBFGS(Rosenbrock(), has_aux=True)
+    st = opt.init(params, filter_spec)
+    n_steps = 0
+    while not st.opt_state.done and n_steps < 100:
+        params, st, _ = opt.step(params, st, 1.)
+        n_steps += 1
+
+    assert st.opt_state.done
+    assert jnp.allclose(params.x, 1., atol=1.e-5)
+    assert params.frozen == 2.
+
+    # stepping past convergence is harmless
+    params, st, (losses, _) = opt.run(params, st, 20, 1.)
+    assert jnp.allclose(losses, 4.)
+    assert jnp.allclose(params.x, 1., atol=1.e-5)
 
 
 def test_energy_and_residual_loss_returns(problem):
