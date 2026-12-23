@@ -313,3 +313,17 @@ def test_poisson_with_mixed_bcs():
     us = problem.physics.vmap_field_values(params.fields, problem.coords, 0.)
     expected = jax.vmap(exact, in_axes=(0, None))(problem.coords, 0.)
     assert jnp.max(jnp.abs(us[:, 0] - expected)) < 5.e-3
+
+
+@pytest.mark.parametrize("p_order", [1, 2])
+def test_triangle_meshes(p_order):
+    domain = CollocationDomain(
+        str(MESHES / "mesh_1x.g"), jnp.array([0., 1.]), p_order=p_order
+    )
+    for name, sides in domain.mesh.sideSets.items():
+        conns = np.asarray(domain.mesh.conns)
+        faces = np.asarray(domain.mesh.parentElement.faceNodes)
+        nodes = np.unique([conns[e][faces[s]] for e, s in np.asarray(sides)])
+        phis = jax.vmap(distance_function(domain, [name]))(domain.coords)
+        assert np.allclose(phis[nodes], 0., atol=1.e-12)
+        assert np.all(np.delete(np.asarray(phis), nodes) > 1.e-6)

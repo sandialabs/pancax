@@ -30,7 +30,7 @@ class ForwardProblem(eqx.Module):
     ics: List[Callable]
     dirichlet_bcs: List[DirichletBC]
     neumann_bcs: List[NeumannBC]
-    # one for each Neumann condition, but only for variational domains
+    # one for each Neumann condition
     neumann_surfaces: List[SurfaceFunctionSpace]
     is_delta_pinn: bool
 
@@ -97,16 +97,19 @@ class ForwardProblem(eqx.Module):
         self.dirichlet_bcs = dirichlet_bcs
         self.neumann_bcs = neumann_bcs
         self.neumann_surfaces = []
-        if isinstance(domain, VariationalDomain):
-            for bc in neumann_bcs:
-                if not 0 <= bc.component < physics.n_dofs:
-                    raise ValueError(
-                        f"NeumannBC on {bc.sideset} has component "
-                        f"{bc.component}, but there are {physics.n_dofs} dofs"
-                    )
-                self.neumann_surfaces.append(
-                    SurfaceFunctionSpace(domain.mesh, bc.sideset)
+        for bc in neumann_bcs:
+            n_fluxes = getattr(physics, "n_fluxes", physics.n_dofs)
+            if not 0 <= bc.component < n_fluxes:
+                raise ValueError(
+                    f"NeumannBC on {bc.sideset} has component "
+                    f"{bc.component}, but there are {n_fluxes}"
                 )
+            # Strong forms use one point for each side. The normal of a flat
+            # side only matches that of the curved boundary it is on there
+            degree = 1 if type(domain) is CollocationDomain else None
+            self.neumann_surfaces.append(
+                SurfaceFunctionSpace(domain.mesh, bc.sideset, degree)
+            )
         self.is_delta_pinn = is_delta_pinn
 
     def boundary_work(self, t, us):

@@ -1,3 +1,4 @@
+from jax import vmap
 from jaxtyping import Array, Float, Int
 from pancax.fem import DofManager, FunctionSpace, Mesh, SimplexTriElement, \
     NonAllocatedFunctionSpace, QuadratureRule
@@ -77,12 +78,23 @@ class CollocationDomain(BaseDomain):
     coords: Float[Array, "nn nd"]
     times: Union[Float[Array, "nt"], Float[Array, "nn 1"]]
     dof_manager: DofManager
+    # part of the volume (or area) of the domain that is closest to each node
+    nodal_volumes: Float[Array, "nn"]
 
     def __init__(
         self, mesh_file: str, times: Float[Array, "nt"],
         p_order: Optional[int] = 1
     ) -> None:
         super().__init__(mesh_file, times, p_order=p_order)
+        fspace = NonAllocatedFunctionSpace(
+            self.mesh, QuadratureRule(self.mesh.parentElement, 2)
+        )
+        conns = onp.asarray(self.mesh.conns)
+        volumes = jnp.sum(vmap(fspace.JxWs)(self.coords[conns]), axis=1)
+        # an equal part of each element for each of its nodes
+        self.nodal_volumes = jnp.zeros(len(self.coords)).at[conns].add(
+            volumes[:, None] / conns.shape[1]
+        )
 
 
 class CollocationDataLoader(eqx.Module):

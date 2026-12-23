@@ -52,7 +52,9 @@ class NeumannBC(eqx.Module):
 
     For a ``CollocationDomain`` it is the normal derivative, du/dn =
     function(x, t), where n is the outward normal. ``Parameters_v2`` satisfies
-    these by construction.
+    these by construction. The exceptions are ``SolidMechanics`` and
+    ``MixedSolidMechanics``, where it is a component of the traction, as a
+    force per undeformed area. These need a ``NeumannBCLoss``.
 
     For a ``VariationalDomain`` it is the natural condition of the energy, and
     losses with an energy include its work. For ``Poisson`` this is also du/dn,

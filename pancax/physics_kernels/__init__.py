@@ -13,7 +13,7 @@ from .solid_mechanics import (
     PlaneStress,
     ThreeDimensional,
 )
-from .solid_mechanics import SolidMechanics
+from .solid_mechanics import MixedSolidMechanics, SolidMechanics
 
 __all__ = [
     "BasePhysics",
@@ -29,5 +29,6 @@ __all__ = [
     "PlaneStrain",
     "PlaneStress",
     "ThreeDimensional",
+    "MixedSolidMechanics",
     "SolidMechanics"
 ]

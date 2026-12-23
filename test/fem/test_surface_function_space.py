@@ -106,6 +106,10 @@ def test_side_sets_of_unit_square_and_cube(mesh_file, order):
             lambda x: x[i] - x_0, mesh.coords[:, i] - x_0
         )
         assert np.allclose(value, area * lengths[i]**2 / 3.)
+        # sides are at the minimum or maximum of one coordinate
+        side = surface.xs[0, 0, axis]
+        sign = 1. if np.isclose(side, jnp.max(mesh.coords[:, axis])) else -1.
+        assert np.allclose(surface.normals, sign * np.eye(len(lengths))[axis])
 
 
 def test_unknown_side_set():

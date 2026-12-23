@@ -78,6 +78,7 @@ class SurfaceFunctionSpace(eqx.Module):
     shapes: Float[Array, "ns nq nnpe"]
     xs: Float[Array, "ns nq nd"]
     JxWs: Float[Array, "ns nq"]
+    normals: Float[Array, "ns nq nd"]
 
     def __init__(
         self, mesh: Mesh, sideset: str, degree: Optional[int] = None
@@ -111,16 +112,23 @@ class SurfaceFunctionSpace(eqx.Module):
         coords = np.asarray(mesh.coords)[conns]
         jacs = np.einsum("sai,sqad->sqid", coords, tangents)
         if jacs.shape[-1] == 1:
-            areas = np.linalg.norm(jacs[..., 0], axis=-1)
-        else:
-            areas = np.linalg.norm(
-                np.cross(jacs[..., 0], jacs[..., 1]), axis=-1
+            normals = np.stack(
+                (jacs[..., 1, 0], -jacs[..., 0, 0]), axis=-1
             )
+        else:
+            normals = np.cross(jacs[..., 0], jacs[..., 1])
+        areas = np.linalg.norm(normals, axis=-1)
+        normals = normals / areas[..., None]
+        xs = np.einsum("sqa,sai->sqi", shapes, coords)
+        # away from the center of the element, whatever order its nodes are in
+        outward = xs - np.mean(coords, axis=1)[:, None, :]
+        signs = np.sign(np.sum(normals * outward, axis=-1))
 
         self.conns = jnp.asarray(conns)
         self.shapes = jnp.asarray(shapes)
-        self.xs = jnp.asarray(np.einsum("sqa,sai->sqi", shapes, coords))
+        self.xs = jnp.asarray(xs)
         self.JxWs = jnp.asarray(areas * w)
+        self.normals = jnp.asarray(normals * signs[..., None])
 
     def integrate_product(self, func, u):
         """
