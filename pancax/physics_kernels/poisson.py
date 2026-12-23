@@ -20,7 +20,7 @@ class Poisson(BaseEnergyFormPhysics, BaseStrongFormPhysics):
 
     def strong_form_neumann_bc(self, params, x, t, n, *args):
         grad_u = self.field_gradients(params, x, t, *args)
-        return -jnp.dot(grad_u, n)
+        return jnp.dot(grad_u, n)
 
     def strong_form_residual(self, params, x, t, *args):
         delta_u = self.field_laplacians(params, x, t, *args)

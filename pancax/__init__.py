@@ -77,6 +77,7 @@ from .physics_kernels import \
     HeatEquation, \
     LaplaceBeltrami, \
     Poisson, \
+    MixedSolidMechanics, \
     SolidMechanics, \
     AbstractMechanicsFormulation, \
     PlaneStrain, \
@@ -192,6 +193,7 @@ __all__ = [
     "PlaneStrain",
     "PlaneStress",
     "ThreeDimensional",
+    "MixedSolidMechanics",
     "SolidMechanics",
     # post-processors
     "PostProcessor",

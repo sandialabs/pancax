@@ -13,6 +13,7 @@ class FourierFeatures(eqx.Module):
     include_input: bool = eqx.field(static=True)
     trainable: bool = eqx.field(static=True)
     use_2pi: bool = eqx.field(static=True)
+    in_features: int = eqx.field(static=True)
     encode_features: int = eqx.field(static=True)
 
     def __init__(
@@ -96,6 +97,7 @@ class FourierFeatures(eqx.Module):
         self.include_input = include_input
         self.trainable = trainable
         self.use_2pi = use_2pi
+        self.in_features = in_features
         self.encode_features = encode_features
 
         if mode == "gaussian":
@@ -132,7 +134,8 @@ class FourierFeatures(eqx.Module):
             raise ValueError(f"Unknown Fourier feature mode: {self.mode}")
 
         if self.include_input:
-            return self.encode_features + fourier_dim
+            # all inputs are included, not only the encoded ones
+            return self.in_features + fourier_dim
 
         return fourier_dim
 

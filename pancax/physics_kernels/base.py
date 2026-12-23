@@ -539,7 +539,27 @@ class BaseEnergyFormPhysics(BasePhysics):
 class BaseStrongFormPhysics(BasePhysics):
     field_value_names: tuple[int, ...]
 
+    @property
+    def n_fluxes(self):
+        """
+        Number of components that a ``NeumannBC`` can have
+        """
+        return self.n_dofs
+
+    @property
+    def neumann_is_normal_derivative(self):
+        """
+        Whether functions in a ``NeumannBC`` are du/dn. If so trial functions
+        satisfy them by construction. Otherwise use ``NeumannBCLoss``.
+        """
+        return True
+
     def strong_form_neumann_bc(self, params, x, t, n, *args):
+        """
+        Flux of each field that functions in a ``NeumannBC`` are equal to
+
+        :param n: outward normal
+        """
         assert (
             False
         ), "Can't call this on the base method. Need to implement for physics."

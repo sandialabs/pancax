@@ -72,7 +72,10 @@ class TrialFunction(AbstractPancaxModel):
         # Neumann conditions are natural in variational forms, where energies
         # account for them, not the trial function
         is_strong_form = not hasattr(problem.domain, "fspace")
-        neumann_bcs = problem.neumann_bcs if is_strong_form else []
+        # Tractions depend on all of the gradient, and are not built in either
+        is_built_in = is_strong_form and \
+            problem.physics.neumann_is_normal_derivative
+        neumann_bcs = problem.neumann_bcs if is_built_in else []
 
         self.dirichlet_functions = []
         self.neumann_functions = []

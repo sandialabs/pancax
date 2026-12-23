@@ -226,7 +226,7 @@ def normalize_elem_type(elem_type: str) -> str:
     et = et.replace("TRIANGLE", "TRI")
     et = et.replace("TETRA", "TET")
 
-    if et in ("TRI", "TRI3"):
+    if et in ("TRI", "TRI3", "SIMPLEX TRI"):
         return "TRI3"
 
     if et in ("QUAD", "QUAD4"):
@@ -278,6 +278,9 @@ def iter_element_blocks(mesh) -> Iterable[ElementBlock]:
             elem_type = mesh.parentElement.elementType
             # TODO fix this for multi block
             conn = mesh.conns
+            if elem_type == "simplex tri":
+                # corners only, whatever the polynomial order is
+                conn = conn[:, mesh.parentElement.vertexNodes]
             elem_ids = blocks[block]
             if elem_type is None or conn is None:
                 raise AttributeError(
