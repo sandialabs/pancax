@@ -1,8 +1,9 @@
 from abc import abstractmethod
 from jax import hessian, jacfwd, value_and_grad, vmap
+from jax.experimental import jet
 from pancax.fem import assemble_sparse_stiffness_matrix
 from pancax.math import small_matrix
-from typing import Callable, Dict
+from typing import Callable, Dict, Optional
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -234,9 +235,28 @@ class BasePhysics(eqx.Module):
         return hessian(self.field_values, argnums=1)(field, x, t, *args)
 
     def field_laplacians(self, field, x, t, *args):
-        return jnp.trace(
-            self.field_hessians(field, x, t, *args), axis1=1, axis2=2
-        )
+        def func(x):
+            return self.field_values(field, x, t, *args)
+
+        # Only the diagonal of the hessian is needed. Taylor mode gets each
+        # entry in one pass, without nesting derivatives
+        def taylor(v):
+            _, (_, ddu) = jet.jet(func, (x,), ((v, jnp.zeros_like(v)),))
+            return ddu
+
+        def nested(v):
+            return jax.jvp(
+                lambda x: jax.jvp(func, (x,), (v,))[1], (x,), (v,)
+            )[1]
+
+        vs = jnp.eye(x.shape[0], dtype=x.dtype)
+        try:
+            ddus = vmap(taylor)(vs)
+        except Exception:
+            # Some operations have no rule for Taylor mode, which is raised as
+            # various types. Errors in the field itself are raised again below
+            ddus = vmap(nested)(vs)
+        return jnp.sum(ddus, axis=0)
 
     def field_time_derivatives(self, field, x, t, *args):
         return jacfwd(self.field_values, argnums=2)(field, x, t, *args)
@@ -263,7 +283,8 @@ class BasePhysics(eqx.Module):
         return vmap(self.field_values, in_axes=in_axes)(field, xs, t, *args)
 
     def vmap_field_values_in_time(
-        self, field, xs, ts, *args, chunk_size: int = 512
+        self, field, xs, ts, *args,
+        chunk_size: Optional[int] = None, nodal_args=None
     ):
         """
         Field values at every point in ``xs`` for every time in ``ts``.
@@ -275,11 +296,17 @@ class BasePhysics(eqx.Module):
         Giving each chunk of points its own copy of the weights turns this
         into a batch of short products that are summed at the end.
 
-        :param chunk_size: number of evaluations per copy of the weights
+        :param chunk_size: number of evaluations per copy of the weights. By
+            default this is small, which is fastest, unless there are so many
+            evaluations that the copies would take a lot of memory
+        :param nodal_args: extra argument for ``field``, with a leading axis of
+            length ``len(xs)``
         :return: array of shape ``(len(ts), len(xs), n_dofs)``
         """
         nt, nx = len(ts), len(xs)
         n = nt * nx
+        if chunk_size is None:
+            chunk_size = 64 if n <= 2 ** 17 else 512
         chunk_size = min(chunk_size, n)
         n_chunks = -(-n // chunk_size)
 
@@ -293,9 +320,19 @@ class BasePhysics(eqx.Module):
 
         def chunk_values(weights, ids):
             field = eqx.combine(weights, static)
+            xs_ids, ts_ids = xs[ids % nx], ts[ids // nx]
+            if nodal_args is None:
+                return vmap(
+                    lambda x, t: self.field_values(field, x, t, *args)
+                )(xs_ids, ts_ids)
+
             return vmap(
-                lambda x, t: self.field_values(field, x, t, *args)
-            )(xs[ids % nx], ts[ids // nx])
+                lambda x, t, nodal: self.field_values(
+                    lambda x, t: field(x, t, nodal), x, t, *args
+                )
+            )(xs_ids, ts_ids, jax.tree_util.tree_map(
+                lambda a: a[ids % nx], nodal_args
+            ))
 
         us = vmap(chunk_values)(weights, ids)
         us = us.reshape((n_chunks * chunk_size,) + us.shape[2:])
@@ -412,23 +449,43 @@ class BaseEnergyFormPhysics(BasePhysics):
             params, domain, t, us, state_old, dt, *args
         )
 
-    def potential_energy_and_residual(
-        self, params, domain, t, us, state_old, dt, *args
+    def potential_energy_and_total_force(
+        self, params, domain, t, us, state_old, dt, *args, boundary_work=None
     ):
+        """
+        Same as ``potential_energy_and_internal_force``, but less the work and
+        forces of external loads
+
+        :param boundary_work: function of ``us``, e.g. from
+            ``ForwardProblem.boundary_work``
+        """
         (pi, state_new), f = self.potential_energy_and_internal_force(
             params, domain, t, us, state_old, dt, *args
+        )
+        if boundary_work is not None:
+            work, f_ext = value_and_grad(boundary_work)(us)
+            pi, f = pi - work, f - f_ext
+        return (pi, state_new), f
+
+    def potential_energy_and_residual(
+        self, params, domain, t, us, state_old, dt, *args, boundary_work=None
+    ):
+        (pi, state_new), f = self.potential_energy_and_total_force(
+            params, domain, t, us, state_old, dt, *args,
+            boundary_work=boundary_work
         )
         return (pi, state_new), _safe_norm(
             f.ravel()[domain.dof_manager.unknownIndices]
         )
 
     def potential_energy_residual_and_reaction_force(
-        self, params, domain, t, us, state_old, dt, *args
+        self, params, domain, t, us, state_old, dt, *args, boundary_work=None
     ):
         global_data = args[0]
         other_args = args[1:]
-        pi, f = self.potential_energy_and_internal_force(
-            params, domain, t, us, state_old, dt, *other_args
+        pi, f = self.potential_energy_and_total_force(
+            params, domain, t, us, state_old, dt, *other_args,
+            boundary_work=boundary_work
         )
         R = _safe_norm(f.ravel()[domain.dof_manager.unknownIndices])
         reaction = jnp.sum(

@@ -2,8 +2,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from jax import numpy as jnp
 from jax import vmap
-from typing import Dict, Iterable, List, Optional
-# import jax
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import ConvexHull, QhullError
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional
+import jax
 import numpy as np
 
 
@@ -26,13 +29,13 @@ SIDE_NODES = {
         3: [0, 2, 1],
     },
     "HEX8": {
-        # Bottom, top, front, right, back, left for standard HEX8.
-        0: [0, 3, 2, 1],
-        1: [4, 5, 6, 7],
-        2: [0, 1, 5, 4],
-        3: [1, 2, 6, 5],
-        4: [2, 3, 7, 6],
-        5: [3, 0, 4, 7],
+        # Exodus numbering, which has the bottom and top last
+        0: [0, 1, 5, 4],
+        1: [1, 2, 6, 5],
+        2: [2, 3, 7, 6],
+        3: [0, 4, 7, 3],
+        4: [0, 3, 2, 1],
+        5: [4, 5, 6, 7],
     },
 }
 
@@ -46,6 +49,14 @@ def safe_norm(x, eps: float = 0.0):
     return jnp.sqrt(jnp.sum(x * x) + eps * eps)
 
 
+def _safe_sqrt(x):
+    """
+    Square root with a gradient of zero, not inf, at zero
+    """
+    is_zero = x <= 0.0
+    return jnp.where(is_zero, 0.0, jnp.sqrt(jnp.where(is_zero, 1.0, x)))
+
+
 def r_conj(a, b):
     """
     R-conjunction a ∧ b.
@@ -57,7 +68,7 @@ def r_conj(a, b):
     This is the alpha=0 R-conjunction:
         a ∧ b = a + b - sqrt(a^2 + b^2)
     """
-    return a + b - jnp.sqrt(a * a + b * b)
+    return a + b - _safe_sqrt(a * a + b * b)
 
 
 def r_equiv_combine(phi_values, m: float = 1.0):
@@ -66,15 +77,72 @@ def r_equiv_combine(phi_values, m: float = 1.0):
 
         phi = (sum_i 1 / phi_i^m)^(-1/m)
 
+    The smallest value is factored out of the sum. This is the same function,
+    but it can be evaluated and differentiated where one phi_i is zero.
+
     phi_values: shape (..., n_entities)
 
     returns: shape (...)
     """
-    inv_sum = jnp.sum(jnp.power(phi_values, -m), axis=-1)
-    return jnp.power(inv_sum, -1.0 / m)
+    k = jnp.argmin(phi_values, axis=-1, keepdims=True)
+    phi_min = jnp.take_along_axis(phi_values, k, axis=-1)
+    is_min = jnp.arange(phi_values.shape[-1]) == k
+    safe = jnp.where(is_min | (phi_values == 0.0), 1.0, phi_values)
+    ratios = jnp.where(is_min, 1.0, phi_min / safe)
+    if float(m).is_integer():
+        # higher derivatives of real powers are nan at zero
+        m = int(m)
+    return phi_min[..., 0] * jnp.power(
+        jnp.sum(ratios ** m, axis=-1), -1.0 / m
+    )
 
 
-def line_segment_adf(x, segment):
+def _trimmed_adf(f, t, tol):
+    """
+    Distance to the part of f = 0 where t >= 0:
+
+        phi = sqrt(f^2 + (sqrt(t^2 + f^4) - t)^2 / 4)
+
+    Written out directly this has no derivative at f = 0, since it goes like
+    |f|. Boundary conditions on derivatives need the one from inside of the
+    domain, which is found here by pulling f out of the square root.
+
+    :param f: signed distance to the line or plane, positive in the domain
+    :param t: trimming function
+    :param tol: distances below this are treated as on the boundary
+    """
+    f = jnp.where(f < -tol, -f, f)
+    is_inside = t > tol
+
+    t_in = jnp.where(is_inside, t, 1.0)
+    c = f ** 3 / (jnp.sqrt(t_in * t_in + f ** 4) + t_in)
+    phi_in = f * jnp.sqrt(1.0 + 0.25 * c * c)
+
+    varphi = _safe_sqrt(t * t + f ** 4)
+    phi_out = _safe_sqrt(f * f + 0.25 * (varphi - t) ** 2)
+    return jnp.where(is_inside, phi_in, phi_out)
+
+
+def _segment_level_sets(x, segment):
+    """
+    Signed distance to the line of a segment, positive on its right, and
+    trimming function. See ``_trimmed_adf``.
+    """
+    x1 = segment[0, :]
+    x2 = segment[1, :]
+
+    L = safe_norm(x2 - x1)
+    x_c = 0.5 * (x1 + x2)
+
+    f = (
+        (x[0] - x1[0]) * (x2[1] - x1[1])
+        - (x[1] - x1[1]) * (x2[0] - x1[0])
+    ) / L
+    t = ((0.5 * L) ** 2 - jnp.sum((x - x_c) ** 2)) / L
+    return f, t
+
+
+def line_segment_adf(x, segment, tol: float = 0.0):
     """
     Approximate distance function to a finite line segment in 2D.
 
@@ -87,40 +155,49 @@ def line_segment_adf(x, segment):
         Shape (2, 2)
         segment[0, :] = first endpoint
         segment[1, :] = second endpoint
+        The domain is on the right when going from the first to the second.
+        This only matters for derivatives on the segment itself.
 
     Returns
     -------
     phi:
         Scalar ADF to the segment.
     """
-    x1 = segment[0, :]
-    x2 = segment[1, :]
-
-    dx = x2 - x1
-    L = safe_norm(dx)
-
-    x_c = 0.5 * (x1 + x2)
-
-    f = (
-        (x[0] - x1[0]) * (x2[1] - x1[1])
-        - (x[1] - x1[1]) * (x2[0] - x1[0])
-    ) / L
-
-    t = ((0.5 * L) ** 2 - safe_norm(x - x_c) ** 2) / L
-
-    varphi = jnp.sqrt(t * t + f ** 4)
-
-    phi = jnp.sqrt(f * f + 0.25 * (varphi - t) ** 2)
-
-    return phi
+    return _trimmed_adf(*_segment_level_sets(x, segment), tol)
 
 
-def polygon_face_adf(x, face):
+def _polygon_level_sets(x, face):
+    """
+    Signed distance to the plane of a convex polygon, positive on the inside,
+    and trimming function. See ``_trimmed_adf``.
+    """
+    n_vertices = face.shape[0]
+
+    # Outward normal from vertex ordering.
+    n_out_unnorm = jnp.cross(face[1] - face[0], face[2] - face[0])
+    n_out = n_out_unnorm / safe_norm(n_out_unnorm)
+
+    # Signed distance to the infinite plane, positive inside.
+    f = -jnp.dot(x - face[0], n_out)
+
+    # Projection of x onto the face plane.
+    p = x + f * n_out
+
+    # Trim with the half plane inside of each edge
+    t = None
+    for i in range(n_vertices):
+        a, b = face[i], face[(i + 1) % n_vertices]
+        inward = jnp.cross(n_out, (b - a) / safe_norm(b - a))
+        s = jnp.dot(p - a, inward)
+        t = s if t is None else r_conj(t, s)
+    return f, t
+
+
+def polygon_face_adf(x, face, tol: float = 0.0):
     """
     Approximate distance function to a finite planar polygonal face in 3D.
 
-    The face is assumed to be a triangle or quadrilateral with outward-oriented
-    vertex ordering.
+    The face is assumed to be convex with outward-oriented vertex ordering.
 
     Parameters
     ----------
@@ -128,87 +205,14 @@ def polygon_face_adf(x, face):
         Shape (3,)
 
     face:
-        Shape (n_vertices, 3), where n_vertices is 3 or 4.
+        Shape (n_vertices, 3)
 
     Returns
     -------
     phi:
         Scalar ADF to the finite face.
     """
-    n_vertices = face.shape[0]
-
-    x0 = face[0, :]
-    x1 = face[1, :]
-    x2 = face[2, :]
-
-    # Outward normal from vertex ordering.
-    n_out_unnorm = jnp.cross(x1 - x0, x2 - x0)
-    n_out = n_out_unnorm / safe_norm(n_out_unnorm)
-
-    # Inward normal.
-    nu = -n_out
-
-    # Signed distance to the infinite plane, positive inside.
-    f = jnp.dot(x - x0, nu)
-
-    # Projection of x onto the face plane.
-    p = x - f * nu
-
-    centroid = jnp.mean(face, axis=0)
-
-    # Build edge half-space functions.
-    def edge_s(i):
-        a = face[i, :]
-        b = face[(i + 1) % n_vertices, :]
-
-        e = b - a
-        ehat = e / safe_norm(e)
-
-        # Candidate inward in-plane normal.
-        #
-        # For outward-oriented polygon, n_out x ehat usually points inward.
-        m = jnp.cross(n_out, ehat)
-
-        # Robustly flip if needed so that it points toward centroid.
-        sign = jnp.dot(centroid - a, m)
-        m = jnp.where(sign < 0.0, -m, m)
-
-        return jnp.dot(p - a, m)
-
-    s0 = edge_s(0)
-    s1 = edge_s(1)
-    t = r_conj(s0, s1)
-
-    if n_vertices == 3:
-        s2 = edge_s(2)
-        t = r_conj(t, s2)
-    elif n_vertices == 4:
-        s2 = edge_s(2)
-        s3 = edge_s(3)
-        t = r_conj(t, s2)
-        t = r_conj(t, s3)
-    else:
-        raise ValueError("polygon_face_adf only supports triangles and quads.")
-
-    varphi = jnp.sqrt(t * t + f ** 4)
-
-    phi = jnp.sqrt(f * f + 0.25 * (varphi - t) ** 2)
-
-    return phi
-
-
-def triangle_face_adf(x, tri_face):
-    """
-    tri_face shape: (3, 3)
-    """
-    return polygon_face_adf(x, tri_face)
-
-
-def quad_face_adf(x, quad_face):
-    """
-    quad_face shape: (4, 3)
-    """
-    return polygon_face_adf(x, quad_face)
+    return _trimmed_adf(*_polygon_level_sets(x, face), tol)
 
 
 def normalize_elem_type(elem_type: str) -> str:
@@ -371,6 +375,19 @@ def build_element_lookup(mesh) -> Dict[int, ElementRecord]:
         next_elem_id += n_elem
 
     return lookup
+
+
+def orient_edge(
+    edge_nodes: np.ndarray, elem_conn: np.ndarray, coords: np.ndarray
+):
+    """
+    Orient a 2D edge to have its parent element on the right
+    """
+    a, b = coords[edge_nodes[0]], coords[edge_nodes[1]]
+    c = np.mean(coords[elem_conn], axis=0) - a
+    if c[0] * (b - a)[1] - c[1] * (b - a)[0] < 0.0:
+        edge_nodes = edge_nodes[::-1]
+    return edge_nodes
 
 
 def orient_face_outward(
@@ -563,13 +580,15 @@ def get_boundary_entities(
 
                 local_nodes = SIDE_NODES[elem_type][side_id]
                 edge_nodes = conn[local_nodes]
-                edges.append(edge_nodes)
+                edges.append(orient_edge(edge_nodes, conn, coords))
 
             edges = np.asarray(edges, dtype=np.int64)
 
             if deduplicate:
-                sorted_edges = np.sort(edges, axis=1)
-                edges = np.unique(sorted_edges, axis=0)
+                _, idx = np.unique(
+                    np.sort(edges, axis=1), axis=0, return_index=True
+                )
+                edges = edges[np.sort(idx)]
 
             return BoundaryEntities(edges_2d=edges)
 
@@ -638,6 +657,231 @@ def get_boundary_entities(
             raise ValueError(f"Unsupported spatial dimension: {spatial_dim}")
 
 
+def merge_collinear_edges(edges, coords, tol: float = 1.0e-6):
+    """
+    Join connected edges that lie on one line, going the same way.
+
+    Besides being cheaper, this is more accurate. The distance function is only
+    normalized away from the ends of segments, and the ends of mesh edges are
+    the nodes, where fields are usually evaluated.
+
+    :return: end points of the segments, shape (n_segments, 2, 2)
+    """
+    edges = [tuple(int(n) for n in edge) for edge in edges]
+    directions = [coords[b] - coords[a] for a, b in edges]
+    directions = [d / np.linalg.norm(d) for d in directions]
+    starting_at, ending_at = {}, {}
+    for e, (a, b) in enumerate(edges):
+        starting_at.setdefault(a, []).append(e)
+        ending_at.setdefault(b, []).append(e)
+
+    unused = set(range(len(edges)))
+    segments = []
+    while unused:
+        first = min(unused)
+        unused.remove(first)
+        a, b = edges[first]
+
+        # compare to the first edge, so fine curved boundaries do not merge
+        def find(candidates):
+            for e in candidates:
+                if e in unused and \
+                        np.allclose(directions[e], directions[first], 0., tol):
+                    unused.remove(e)
+                    return e
+            return None
+
+        while (e := find(starting_at.get(b, []))) is not None:
+            b = edges[e][1]
+        while (e := find(ending_at.get(a, []))) is not None:
+            a = edges[e][0]
+        segments.append(coords[[a, b]])
+    return np.array(segments)
+
+
+def _polygon_area_vector(polygon):
+    return 0.5 * np.sum(
+        np.cross(polygon - polygon[0], np.roll(polygon, -1, 0) - polygon[0]),
+        axis=0
+    )
+
+
+def merge_coplanar_faces(faces, coords, tol: float = 1.0e-6):
+    """
+    Join connected faces that lie on one plane, if they make up a convex
+    polygon. Others are left as they are. See ``merge_collinear_edges``.
+
+    :param faces: list of arrays with the nodes of each face, oriented outward
+    :return: list of polygons, each with shape (n_vertices, 3)
+    """
+    size = np.max(np.ptp(coords, axis=0))
+    polygons = [coords[face] for face in faces]
+    areas = np.array([_polygon_area_vector(p) for p in polygons])
+    normals = areas / np.linalg.norm(areas, axis=1, keepdims=True)
+    offsets = np.array([
+        n @ np.mean(p, axis=0) for n, p in zip(normals, polygons)
+    ]) / size
+    # adding zero turns -0. into 0.
+    _, planes = np.unique(
+        np.round(np.column_stack((normals, offsets)), 5) + 0.0,
+        axis=0, return_inverse=True
+    )
+    planes = planes.ravel()
+
+    merged = []
+    for plane in range(planes.max() + 1):
+        ids = np.flatnonzero(planes == plane)
+        nodes = np.concatenate([faces[i] for i in ids])
+        members = np.repeat(np.arange(len(ids)), [len(faces[i]) for i in ids])
+        _, nodes = np.unique(nodes, return_inverse=True)
+        incidence = coo_matrix(
+            (np.ones(len(nodes)), (members, nodes.ravel()))
+        ).tocsr()
+        n_parts, parts = connected_components(incidence @ incidence.T)
+        for part in range(n_parts):
+            part = ids[parts == part]
+            polygon = _convex_union(
+                [polygons[i] for i in part], normals[part[0]], tol
+            )
+            if polygon is None:
+                merged.extend(polygons[i] for i in part)
+            else:
+                merged.append(polygon)
+    return merged
+
+
+def _convex_union(polygons, normal, tol):
+    """
+    Union of polygons in a plane, or None if it is not convex
+    """
+    points = np.concatenate(polygons)
+    e1 = polygons[0][1] - polygons[0][0]
+    e1 = e1 / np.linalg.norm(e1)
+    # counter clockwise in this basis is outward
+    xs = (points - points[0]) @ np.column_stack((e1, np.cross(normal, e1)))
+    try:
+        hull = ConvexHull(xs)
+    except QhullError:
+        return None
+
+    # volume is the area in 2D
+    area = sum(_polygon_area_vector(p) @ normal for p in polygons)
+    if abs(hull.volume - area) > tol * area:
+        return None
+
+    # drop points in the middle of straight sides
+    ids = hull.vertices
+    prev, after = xs[np.roll(ids, 1)], xs[np.roll(ids, -1)]
+    d1, d2 = xs[ids] - prev, after - xs[ids]
+    sines = (d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]) / (
+        np.linalg.norm(d1, axis=1) * np.linalg.norm(d2, axis=1)
+    )
+    return points[ids[sines > tol]]
+
+
+def _split_untrimmed(shapes, coords, tol: float = 1.0e-6):
+    """
+    Find the segments or polygons that have the whole mesh on one side of their
+    line or plane, with nothing on it besides themselves. This holds for all
+    sides of a convex domain. The distance to the line or plane is then exact
+    in the domain. It is also linear, unlike the distance to a finite shape,
+    which bends around its ends and has singular second derivatives there.
+
+    :return: points on, and inward normals of, the lines or planes, and the
+        remaining shapes
+    """
+    tol = tol * np.max(np.ptp(coords, axis=0))
+    points, normals, trimmed = [], [], []
+    for shape in shapes:
+        if len(shape) == 2:
+            e = shape[1] - shape[0]
+            normal = np.array([e[1], -e[0]])
+        else:
+            normal = -_polygon_area_vector(shape)
+        normal = normal / np.linalg.norm(normal)
+        f = (coords - shape[0]) @ normal
+        on_plane = coords[np.abs(f) <= tol]
+
+        # inside of the ends of the segment, or the sides of the polygon
+        is_inside = np.ones(len(on_plane), dtype=bool)
+        for a, b in zip(shape, np.roll(shape, -1, axis=0)):
+            inward = b - a if len(shape) == 2 else np.cross(-normal, b - a)
+            inward = inward / np.linalg.norm(inward)
+            is_inside &= (on_plane - a) @ inward >= -tol
+
+        if np.all(f >= -tol) and np.all(is_inside):
+            points.append(shape[0])
+            normals.append(normal)
+        else:
+            trimmed.append(shape)
+    return np.array(points), np.array(normals), trimmed
+
+
+def boundary_tolerance(domain):
+    """
+    Distance below which a point is considered to be on the boundary
+    """
+    eps = float(jnp.finfo(jnp.asarray(0.0).dtype).eps)
+    return 100.0 * eps * float(np.max(np.abs(np.asarray(domain.mesh.coords))))
+
+
+def _distances_to_shapes(
+    domain, ssets, side_set_format="exodus", deduplicate=True
+):
+    """
+    :return: function of a point giving the distance to each segment or polygon
+        that makes up the side sets, and whether the point is on the end of one
+        where its distance is not smooth. Also the number of these shapes
+    """
+    coords = np.asarray(domain.mesh.coords)
+    tol = boundary_tolerance(domain)
+
+    entities = get_boundary_entities(
+        domain,
+        sset_names=ssets,
+        side_set_format=side_set_format,
+        deduplicate=deduplicate,
+    )
+
+    if coords.shape[1] == 2:
+        if entities.edges_2d is None or len(entities.edges_2d) == 0:
+            raise ValueError("No 2D boundary edges were found.")
+        shapes = merge_collinear_edges(entities.edges_2d, coords)
+        level_sets = _segment_level_sets
+    elif coords.shape[1] == 3:
+        faces = [
+            face for group in (entities.tri_faces_3d, entities.quad_faces_3d)
+            if group is not None for face in group
+        ]
+        if len(faces) == 0:
+            raise ValueError("No 3D boundary faces were found.")
+        shapes = merge_coplanar_faces(faces, coords)
+        level_sets = _polygon_level_sets
+    else:
+        raise ValueError(f"Unsupported spatial dimension: {coords.shape[1]}")
+
+    points, normals, trimmed = _split_untrimmed(shapes, coords)
+    # one batch for each number of vertices
+    trimmed = [
+        np.array([shape for shape in trimmed if len(shape) == n])
+        for n in sorted({len(shape) for shape in trimmed})
+    ]
+
+    def distances(x):
+        phis, on_ends = [], []
+        for shape in trimmed:
+            f, t = vmap(level_sets, in_axes=(None, 0))(x, jnp.asarray(shape))
+            phis.append(_trimmed_adf(f, t, tol))
+            on_ends.append((jnp.abs(f) <= tol) & (jnp.abs(t) <= tol))
+        if len(points) > 0:
+            f = jnp.sum((x - points) * normals, axis=1)
+            phis.append(jnp.where(f < -tol, -f, f))
+            on_ends.append(jnp.zeros(len(points), dtype=bool))
+        return jnp.concatenate(phis), jnp.concatenate(on_ends)
+
+    return distances, len(shapes)
+
+
 def distance_function(
     domain,
     ssets: List[str],
@@ -646,8 +890,11 @@ def distance_function(
     deduplicate: bool = True,
 ):
     """
-    Build a batched approximate distance function phi(X)
-    for boundary side sets.
+    Build an approximate distance function phi(x) for boundary side sets.
+
+    It is zero on the side sets, positive elsewhere, and its derivative normal
+    to them is one except where flat parts of the boundary meet. Flat parts
+    are joined, whatever the number of elements along them.
 
     Supports:
         2D:
@@ -662,7 +909,7 @@ def distance_function(
     Parameters
     ----------
     domain:
-        Object with domain.fspace.mesh.
+        Object with domain.mesh.
 
     ssets:
         List of side-set names.
@@ -676,347 +923,185 @@ def distance_function(
             side sets contain (element_id, side_id) pairs.
 
         "nodes":
-            side sets already contain boundary node IDs.
+            side sets already contain boundary node IDs. These are not
+            oriented, so derivatives on the boundary may have the wrong sign.
 
     deduplicate:
         Whether to remove repeated edges/faces.
 
     Returns
     -------
-    phi_batched:
-        Function mapping X with shape (n_points, dim) to phi values
-        with shape (n_points,).
+    phi:
+        Function mapping one point with shape (dim,) to a scalar. Use vmap for
+        several points.
     """
-    mesh = domain.mesh
-    coords_np = np.asarray(mesh.coords)
-    spatial_dim = coords_np.shape[1]
-
-    entities = get_boundary_entities(
-        domain,
-        sset_names=ssets,
-        side_set_format=side_set_format,
-        deduplicate=deduplicate,
+    distances, _ = _distances_to_shapes(
+        domain, ssets, side_set_format, deduplicate
     )
 
-    coords = jnp.asarray(coords_np)
+    def phi(x):
+        return r_equiv_combine(distances(x)[0], m=m)
 
-    if spatial_dim == 2:
-        if entities.edges_2d is None or len(entities.edges_2d) == 0:
-            raise ValueError("No 2D boundary edges were found.")
-
-        edges = jnp.asarray(entities.edges_2d)
-        segments = coords[edges, :]  # shape (n_edges, 2, 2)
-
-        def phi_one(x):
-            phi_edges = vmap(line_segment_adf, in_axes=(None, 0))(x, segments)
-            return r_equiv_combine(phi_edges, m=m)
-
-        # return vmap(phi_one)
-        return phi_one
-
-    elif spatial_dim == 3:
-        tri_faces = None
-        quad_faces = None
-
-        if entities.tri_faces_3d is not None and \
-                len(entities.tri_faces_3d) > 0:
-            tri_faces = coords[jnp.asarray(entities.tri_faces_3d), :]
-            # shape (n_tri, 3, 3)
-
-        if entities.quad_faces_3d is not None and \
-                len(entities.quad_faces_3d) > 0:
-            quad_faces = coords[jnp.asarray(entities.quad_faces_3d), :]
-            # shape (n_quad, 4, 3)
-
-        if tri_faces is None and quad_faces is None:
-            raise ValueError("No 3D boundary faces were found.")
-
-        def phi_one(x):
-            pieces = []
-
-            if tri_faces is not None:
-                phi_tri = vmap(triangle_face_adf, in_axes=(None, 0))(
-                    x, tri_faces
-                )
-                pieces.append(phi_tri)
-
-            if quad_faces is not None:
-                phi_quad = vmap(quad_face_adf, in_axes=(None, 0))(
-                    x, quad_faces
-                )
-                pieces.append(phi_quad)
-
-            phi_all = jnp.concatenate(pieces, axis=0)
-
-            return r_equiv_combine(phi_all, m=m)
-
-        return vmap(phi_one)
-
-    else:
-        raise ValueError(f"Unsupported spatial dimension: {spatial_dim}")
+    return phi
 
 
-def make_dirichlet_extension_old(
+def singular_points(domain, ssets: List[List[str]]):
+    """
+    Build a function to tell whether distances to side sets, or combinations of
+    them, lack derivatives at a point. These are corners between flat parts of
+    the boundary, and ends of side sets.
+
+    :param ssets: side sets of each boundary
+    :return: the function, and the number of segments or polygons there are
+    """
+    funcs, n_shapes = [], 0
+    for names in ssets:
+        func, n = _distances_to_shapes(domain, names)
+        funcs.append(func)
+        n_shapes = n_shapes + n
+    tol = boundary_tolerance(domain)
+
+    def is_singular(x):
+        n_touching, on_end = 0, False
+        for func in funcs:
+            phis, on_ends = func(x)
+            n_touching = n_touching + jnp.sum(phis <= tol)
+            on_end = on_end | jnp.any(on_ends)
+        return on_end | (n_touching > 1)
+
+    return is_singular, n_shapes
+
+
+class Coefficients(NamedTuple):
+    """
+    See ``solution_structure``
+    """
+    g: Any
+    dg: Any
+    h: Any
+    z: Any
+    dz: Any
+    r: Any
+    direction: Any
+
+
+def solution_structure(
     domain,
-    dirichlet_bcs: List[DirichletBC],
-    deduplicate: bool = True,
-    r_equiv_m: float = 1.0,
+    dirichlet_ssets: List[List[str]],
+    neumann_ssets: List[List[str]],
+    m: float = 1.0
 ):
-    if len(dirichlet_bcs) == 0:
-        raise ValueError("At least one DirichletBC is required.")
+    r"""
+    Coefficients of a trial function that satisfies boundary conditions for
+    any networks N and M.
 
-    # Build one phi_i per Dirichlet BC group.
-    phi_funs = []
-    mus = []
+    The conditions are u = g_i on Dirichlet boundaries and du/dn = h_j on
+    Neumann boundaries, where n points outward. The former are satisfied by
 
-    for bc in dirichlet_bcs:
-        assert bc.sset_name is not None, \
-            "Distance functions require dirichlet bcs to be set with sidesets"
-        phi_i = distance_function(
-            domain, [bc.sset_name],
-            m=r_equiv_m,
-            # side_set_format=side_set_format,
-            side_set_format="exodus",
-            deduplicate=deduplicate,
-        )
-        phi_funs.append(phi_i)
-        # mus.append(float(bc.mu))
-        mus.append(1.0)  # for interpolation stuff
+    .. math::
+      v = \sum_i w_i g_i + \phi_D N
 
-    mus = tuple(mus)
+    with inverse distance weights w_i, and the distance phi_D to all Dirichlet
+    boundaries. Following approach I (eqn. 33) of Sukumar and Srivastava (2022)
+    the normal derivatives are then corrected by
 
-    # If there is only one Dirichlet BC group, no interpolation is needed.
-    # Use its value function directly.
-    if len(dirichlet_bcs) == 1:
-        bc0 = dirichlet_bcs[0]
+    .. math::
+      u = v - \sum_j \psi_j\left(\nabla\phi_j\cdot\nabla v + h_j
+      - \phi_j M\right)
 
-        def g_ext_single(x, t=None):
-            return bc0.function(x, t)
+    For one boundary of each kind psi_j is phi_D phi_j / (phi_D + phi_j), the
+    distance to both. In general
 
-        return g_ext_single
+    .. math::
+      \psi_j = \phi_j\frac{\phi_D}{\phi_D + \phi_j}
+      \prod_{k\neq j}\frac{\phi_k^2}{\phi_k^2 + \phi_j^2}
 
-    def g_ext(x, t):
+    which is zero on Dirichlet boundaries, and has a normal derivative of one
+    on boundary j and zero on other Neumann boundaries.
+
+    The result is linear in the network and in the boundary conditions,
+
+    .. math::
+      u = \sum_i (g^c_i g_i + dg^c_i\mathbf{d}\cdot\nabla g_i)
+      + \sum_j h^c_j h_j + z^c N + dz^c\mathbf{d}\cdot\nabla N + r^c M
+
+    where the names are those of the fields of ``Coefficients``. None of these
+    depend on the networks.
+
+    M = N also satisfies the conditions, but is hard to train. Second normal
+    derivatives of u at a Neumann boundary are then set by those of N alone,
+    which appear as a degenerate operator, -(\phi N'')'.
+
+    :param dirichlet_ssets: side sets of each Dirichlet condition
+    :param neumann_ssets: side sets of each Neumann condition
+    :param m: R-equivalence exponent
+    :return: function of a point giving ``Coefficients``
+    """
+    dirichlet_phis = [
+        distance_function(domain, ssets, m=m) for ssets in dirichlet_ssets
+    ]
+    neumann_phis = [
+        distance_function(domain, ssets, m=m) for ssets in neumann_ssets
+    ]
+    tol = boundary_tolerance(domain)
+
+    def dirichlet_part(x):
         """
-        Pointwise transfinite interpolant.
+        Weights w_i and distance phi_D
         """
-        # phis shape: (K,)
-        phis = jnp.stack([phi_fun(x) for phi_fun in phi_funs], axis=0)
+        if len(dirichlet_phis) == 0:
+            return jnp.zeros(0), jnp.ones(())
+        phis = jnp.array([phi(x) for phi in dirichlet_phis])
+        # Scaled by the distance to the closest boundary, so that they can be
+        # evaluated and differentiated on it. Averages where several meet
+        k = jnp.argmin(phis)
+        is_zero = phis <= tol
+        is_closest = jnp.arange(len(dirichlet_phis)) == k
+        weights = phis[k] / jnp.where(is_closest | is_zero, 1.0, phis)
+        weights = jnp.where(is_closest | is_zero, 1.0, weights)
+        return weights / jnp.sum(weights), r_equiv_combine(phis, m=m)
 
-        # powers_i = phi_i^{mu_i}
-        powers = jnp.stack(
-            [
-                phis[i] ** mus[i]
-                for i in range(len(dirichlet_bcs))
-            ],
-            axis=0,
+    def ratio(a, b):
+        # a / (a + b), or zero if both are
+        total = a + b
+        is_zero = total <= 0.0
+        return jnp.where(is_zero, 0.0, a / jnp.where(is_zero, 1.0, total))
+
+    def coefficients(x):
+        weights, phi_d = dirichlet_part(x)
+        if len(neumann_phis) == 0:
+            return Coefficients(
+                g=weights, dg=jnp.zeros_like(weights), h=jnp.zeros(0),
+                z=phi_d, dz=jnp.zeros(()), r=jnp.zeros(()),
+                direction=jnp.zeros_like(x)
+            )
+
+        phis, grad_phis = [], []
+        for phi in neumann_phis:
+            phi_j, grad_phi_j = jax.value_and_grad(phi)(x)
+            phis.append(phi_j)
+            grad_phis.append(grad_phi_j)
+
+        psis = []
+        for j, phi_j in enumerate(phis):
+            psi = phi_j
+            if len(dirichlet_phis) > 0:
+                psi = psi * ratio(phi_d, phi_j)
+            for k, phi_k in enumerate(phis):
+                if k != j:
+                    psi = psi * ratio(phi_k ** 2, phi_j ** 2)
+            psis.append(psi)
+
+        direction = -sum(psi * dphi for psi, dphi in zip(psis, grad_phis))
+        _, (dweights, dphi_d) = jax.jvp(dirichlet_part, (x,), (direction,))
+        return Coefficients(
+            g=weights + dweights,
+            dg=weights,
+            h=-jnp.array(psis),
+            z=phi_d + dphi_d,
+            dz=phi_d,
+            r=sum(psi * phi for psi, phi in zip(psis, phis)),
+            direction=direction
         )
 
-        # Product-form Shepard/transfinite weights:
-        #
-        # numerator_i = product_{j != i} phi_j^{mu_j}
-        #
-        numerators = []
-
-        for i in range(len(dirichlet_bcs)):
-            prod_i = jnp.asarray(1.0)
-            for j in range(len(dirichlet_bcs)):
-                if j != i:
-                    prod_i = prod_i * powers[j]
-            numerators.append(prod_i)
-
-        numerators = jnp.stack(numerators, axis=0)
-
-        denom = jnp.sum(numerators)
-
-        weights = numerators / denom
-
-        values = jnp.stack(
-            [
-                # dirichlet_bcs[i].value(x, t)
-                dirichlet_bcs[i].function(x, t)
-                for i in range(len(dirichlet_bcs))
-            ],
-            axis=0,
-        )
-
-        return jnp.sum(weights * values, axis=0)
-
-    return g_ext
-
-
-def _as_sset_list(sset_name):
-    """
-    Allow bc.sset_name to be either a string or a list/tuple of strings.
-    """
-    if isinstance(sset_name, str):
-        return [sset_name]
-    elif isinstance(sset_name, (list, tuple)):
-        return list(sset_name)
-    else:
-        raise TypeError(
-            "bc.sset_name must be a string or a list/tuple of strings."
-        )
-
-
-def _weighted_sum_values(weights, values):
-    """
-    Compute sum_i weights_i values_i with broadcasting.
-
-    weights:
-        shape (K,)
-
-    values:
-        shape (K,) for scalar values, or (K, ncomp) for vector values,
-        or more generally (K, ...).
-
-    returns:
-        shape values.shape[1:]
-    """
-    w = weights
-
-    # Expand weights until compatible with values.
-    while w.ndim < values.ndim:
-        w = w[..., None]
-
-    return jnp.sum(w * values, axis=0)
-
-
-def make_dirichlet_extension(
-    domain,
-    dirichlet_bcs: List,
-    deduplicate: bool = True,
-    r_equiv_m: float = 1.0,
-    weight_mu: float = 1.0,
-    eps: float = 1.0e-10,
-    boundary_tol: float = 1.0e-12,
-):
-    """
-    Construct a robust pointwise Dirichlet extension g(x,t).
-
-    Parameters
-    ----------
-    domain:
-        Your domain object.
-
-    dirichlet_bcs:
-        List of Dirichlet BC objects. Each bc should have:
-            bc.sset_name
-            bc.function(x, t)
-
-        bc.sset_name may be a string or a list of strings.
-
-    deduplicate:
-        Passed to distance_function.
-
-    r_equiv_m:
-        m used inside each boundary-group distance function.
-
-    weight_mu:
-        Shepard/transfinite interpolation exponent mu.
-        Usually 1.0 for value interpolation.
-
-    eps:
-        Small positive floor used for inverse-distance weights.
-        For float32, 1e-10 or 1e-8 is often safer than 1e-12.
-
-    boundary_tol:
-        Tolerance used to detect active boundary pieces.
-
-    Returns
-    -------
-    g_ext:
-        Function g_ext(x, t=None).
-    """
-    if len(dirichlet_bcs) == 0:
-        raise ValueError("At least one DirichletBC is required.")
-
-    # Build one phi_i per Dirichlet BC group.
-    phi_funs = []
-
-    for bc in dirichlet_bcs:
-        assert bc.sset_name is not None, (
-            "Distance functions require Dirichlet BCs"
-            " to be associated with side sets."
-        )
-
-        ssets_i = _as_sset_list(bc.sset_name)
-
-        phi_i = distance_function(
-            domain,
-            ssets_i,
-            m=r_equiv_m,
-            side_set_format="exodus",
-            deduplicate=deduplicate,
-        )
-
-        phi_funs.append(phi_i)
-
-    # If there is only one Dirichlet BC group, use its value directly.
-    # No transfinite interpolation is needed.
-    if len(dirichlet_bcs) == 1:
-        bc0 = dirichlet_bcs[0]
-
-        def g_ext_single(x, t=None):
-            return bc0.function(x, t)
-
-        return g_ext_single
-
-    K = len(dirichlet_bcs)
-
-    def g_ext(x, t=None):
-        """
-        Pointwise robust transfinite interpolant.
-        """
-
-        # phis shape: (K,)
-        phis = jnp.stack(
-            [phi_fun(x) for phi_fun in phi_funs],
-            axis=0,
-        )
-
-        # values shape: (K,) for scalar output, or (K, ncomp) for output.
-        values = jnp.stack(
-            [dirichlet_bcs[i].function(x, t) for i in range(K)],
-            axis=0,
-        )
-
-        # ------------------------------------------------------------------
-        # Active-boundary branch.
-        #
-        # active_i = True if x is on Gamma_i.
-        # ------------------------------------------------------------------
-        active = phis <= boundary_tol
-        n_active = jnp.sum(active.astype(phis.dtype))
-
-        has_active = n_active > 0.0
-
-        active_weights = active.astype(phis.dtype) / jnp.maximum(n_active, 1.0)
-
-        g_active = _weighted_sum_values(active_weights, values)
-
-        # ------------------------------------------------------------------
-        # Interior inverse-distance weights.
-        #
-        # Use safe phis to avoid division by zero or log zero.
-        # ------------------------------------------------------------------
-        phi_safe = jnp.maximum(phis, eps)
-
-        # rho_i = phi_i^{-mu}
-        # Use exp/log form for slightly better numerical behavior.
-        rho = jnp.exp(-weight_mu * jnp.log(phi_safe))
-
-        rho_sum = jnp.sum(rho)
-
-        interior_weights = rho / rho_sum
-
-        g_interior = _weighted_sum_values(interior_weights, values)
-
-        # ------------------------------------------------------------------
-        # Select active boundary value if on any boundary group,
-        # otherwise use the interior transfinite interpolant.
-        #
-        # Both branches are finite by construction.
-        # ------------------------------------------------------------------
-        return jnp.where(has_active, g_active, g_interior)
-
-    return g_ext
+    return coefficients

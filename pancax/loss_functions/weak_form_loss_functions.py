@@ -13,7 +13,11 @@ class EnergyLoss(PhysicsLossFunction):
 
     .. math::
       \mathcal{L} = w\Pi\left[u\right] = \
-        w\int_\Omega\psi\left(\mathbf{F}\right)
+        w\left(\int_\Omega\psi\left(\mathbf{F}\right) dV - \
+        \int_{\partial\Omega}\mathbf{h}\cdot\mathbf{u}\,dA\right)
+
+    where h are the fluxes or tractions from the ``neumann_bcs`` of the
+    problem. The minimizer satisfies these conditions approximately.
 
     :param weight: weight for this loss function
     """
@@ -42,7 +46,7 @@ class EnergyLoss(PhysicsLossFunction):
         pi, state_new = physics.potential_energy(
             physics, problem.domain, t, us, state_old, dt, *args
         )
-        return pi, state_new
+        return pi - problem.boundary_work(t, us), state_new
 
     def path_dependent_call(self, params, problem, *args):
         state_old = self.state_variable_init(problem)
@@ -106,7 +110,7 @@ class ResidualMSELoss(PhysicsLossFunction):
 
     def load_step(self, params, domain, t, *args):
         field, physics, state = params
-        us = physics.vmap_field_values(field, domain.coords, t)
+        us = self.field_values(params, domain, jnp.reshape(t, (1,)))[0]
         rs = jnp.linalg.norm(physics.vmap_element_residual(
             field, domain, t, us
         ))
@@ -121,6 +125,9 @@ class EnergyAndResidualLoss(PhysicsLossFunction):
 
     .. math::
       \mathcal{L} = w_1\Pi\left[u\right] + w_2\delta\Pi\left[u\right]_{free}
+
+    where the energy is that in ``EnergyLoss``, including the work of the
+    ``neumann_bcs`` of the problem.
 
     :param energy_weight: Weight for the energy w_1
     :param residual_weight: Weight for the residual w_2
@@ -212,7 +219,8 @@ class EnergyAndResidualLoss(PhysicsLossFunction):
     def load_step(self, params, problem, t, us, dt, state_old):
         field, physics, state = params
         return physics.potential_energy_and_residual(
-            params, problem.domain, t, us, state_old, dt
+            params, problem.domain, t, us, state_old, dt,
+            boundary_work=lambda us: problem.boundary_work(t, us)
         )
 
 
@@ -310,5 +318,6 @@ class EnergyResidualAndReactionLoss(PhysicsLossFunction):
         field, physics, state = params
         return physics.potential_energy_residual_and_reaction_force(
             params, problem.domain, t, us, state_old, dt,
-            problem.global_data, *args
+            problem.global_data, *args,
+            boundary_work=lambda us: problem.boundary_work(t, us)
         )

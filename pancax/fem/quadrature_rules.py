@@ -171,7 +171,7 @@ def create_quadrature_rule_on_quad(quad_degree: int) -> QuadratureRule:
                 40.0 / 81.0,
                 25.0 / 81.0,
                 40.0 / 81.0,
-                25.0 / 80.0,
+                25.0 / 81.0,
             ]
         )
     else:

@@ -1,5 +1,6 @@
 from abc import abstractmethod
 from jax import vmap
+from pancax.networks.trial_function import TrialFunction
 from typing import Optional
 import equinox as eqx
 import jax
@@ -56,7 +57,13 @@ class PhysicsLossFunction(BaseLossFunction):
         Field values at all nodes for each of the given times
         """
         field, physics, _ = params
-        return physics.vmap_field_values_in_time(field, problem.coords, times)
+        nodal_args = None
+        if isinstance(field, TrialFunction):
+            field, nodal = field.split_nodal()
+            nodal_args = nodal.values
+        return physics.vmap_field_values_in_time(
+            field, problem.coords, times, nodal_args=nodal_args
+        )
 
     def path_dependent_loop(
         self, func, start, end, *args,

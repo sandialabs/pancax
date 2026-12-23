@@ -23,7 +23,7 @@ class Tet10Element(BaseElement):
     vertexNodes = jnp.arange(10)
     faceNodes = jnp.array([
         [0, 4, 1, 8, 3, 7],
-        [1, 5, 2, 9, 3, 7],
+        [1, 5, 2, 9, 3, 8],
         [0, 7, 3, 9, 2, 6],
         [0, 6, 2, 5, 1, 4]
     ])

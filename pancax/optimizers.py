@@ -207,6 +207,10 @@ class Adam(AbstractOptimizer):
                 optax.scale(-1.0),
             )
 
+        # updating one long vector takes far less time on a GPU than updating
+        # each weight and bias separately
+        opt = optax.flatten(opt)
+
         super().__init__(
             loss_function,
             opt,
