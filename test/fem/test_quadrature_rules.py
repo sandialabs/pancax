@@ -166,3 +166,15 @@ def test_error_raise_on_bad_quadrature_degree():
 
     with pytest.raises(ValueError):
         QuadratureRule(Tet4Element(), 3)
+
+
+@pytest.mark.parametrize("degree, max_power", [(1, 1), (2, 3), (3, 5)])
+def test_quad_quadrature_exactness(degree, max_power):
+    from pancax.fem import Quad4Element, QuadratureRule
+    import jax.numpy as jnp
+    xi, w = QuadratureRule(Quad4Element(), degree)
+    for n in range(max_power + 1):
+        for m in range(max_power + 1):
+            exact = (1. + (-1.)**n) / (n + 1) * (1. + (-1.)**m) / (m + 1)
+            answer = jnp.sum(w * xi[:, 0]**n * xi[:, 1]**m)
+            assert jnp.abs(answer - exact) < 1e-13

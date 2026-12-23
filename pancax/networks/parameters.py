@@ -227,6 +227,14 @@ class Parameters_v2(AbstractPancaxModel):
     def state(self):
         return self.parameters.state
 
+    def _freeze_nodal(self, filter_spec):
+        # known coefficients of the trial function rather than parameters
+        return eqx.tree_at(
+            lambda x: x.parameters.fields.nodal, filter_spec, replace_fn=(
+                lambda nodal: jtu.tree_map(lambda _: False, nodal)
+            )
+        )
+
     def freeze_fields_filter(self):
         filter_spec = jtu.tree_map(lambda _: True, self)
         fields_filter = jtu.tree_map(lambda _: False, self.parameters.fields)
@@ -247,7 +255,7 @@ class Parameters_v2(AbstractPancaxModel):
         filter_spec = eqx.tree_at(
             lambda x: x.parameters.fields.t_max, filter_spec, replace=False
         )
-        return filter_spec
+        return self._freeze_nodal(filter_spec)
 
     # Move some of below to actually network implementation
     def freeze_physics_filter(self):
@@ -256,7 +264,7 @@ class Parameters_v2(AbstractPancaxModel):
         filter_spec = eqx.tree_at(
             lambda x: x.parameters.physics, filter_spec, physics_filter
         )
-        return filter_spec
+        return self._freeze_nodal(filter_spec)
 
     def freeze_physics_normalization_filter(self):
         filter_spec = jtu.tree_map(lambda _: True, self)
@@ -276,4 +284,4 @@ class Parameters_v2(AbstractPancaxModel):
             lambda tree: tree.parameters.fields.t_max, filter_spec,
             replace=False
         )
-        return filter_spec
+        return self._freeze_nodal(filter_spec)

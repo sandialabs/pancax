@@ -21,7 +21,7 @@ class Hex8Element(BaseElement):
     vertexNodes = jnp.arange(8)
     faceNodes = jnp.array(
         [
-            [0, 1, 5, 6],
+            [0, 1, 5, 4],
             [1, 2, 6, 5],
             [2, 3, 7, 6],
             [0, 4, 7, 3],

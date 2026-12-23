@@ -47,8 +47,22 @@ class DirichletBC(eqx.Module):
 
 
 class NeumannBC(eqx.Module):
+    """
+    Flux of one field on a side set. The meaning depends on the domain.
+
+    For a ``CollocationDomain`` it is the normal derivative, du/dn =
+    function(x, t), where n is the outward normal. ``Parameters_v2`` satisfies
+    these by construction.
+
+    For a ``VariationalDomain`` it is the natural condition of the energy, and
+    losses with an energy include its work. For ``Poisson`` this is also du/dn,
+    but for ``SolidMechanics`` it is a component of the traction, as a force
+    per undeformed area. The direction of the load does not follow the
+    deformation. ``ResidualMSELoss`` does not include it.
+    """
     sideset: str
     function: Optional[BCFunc] = lambda x, t: 0.0
+    component: int = 0
 
     def coordinates(self, mesh, q_rule_1d):
         xigauss, wgauss = q_rule_1d

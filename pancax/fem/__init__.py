@@ -15,6 +15,7 @@ from .mesh import create_structured_mesh_data
 from .quadrature_rules import QuadratureRule
 from .read_exodus_mesh import read_exodus_mesh
 from .sparse_matrix_assembler import assemble_sparse_stiffness_matrix
+from .surface_function_space import SurfaceFunctionSpace
 
 __all__ = [
     "DofManager",
@@ -30,6 +31,7 @@ __all__ = [
     "QuadratureRule",
     "read_exodus_mesh",
     "assemble_sparse_stiffness_matrix",
+    "SurfaceFunctionSpace",
     # elements module
     "Hex8Element",
     "LineElement",

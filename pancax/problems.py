@@ -6,6 +6,7 @@ from pancax.domains import (
     DeltaPINNDomain,
     VariationalDomain
 )
+from pancax.fem import SurfaceFunctionSpace
 from pancax.physics_kernels import (
     BasePhysics,
     BaseStrongFormPhysics,
@@ -29,6 +30,8 @@ class ForwardProblem(eqx.Module):
     ics: List[Callable]
     dirichlet_bcs: List[DirichletBC]
     neumann_bcs: List[NeumannBC]
+    # one for each Neumann condition, but only for variational domains
+    neumann_surfaces: List[SurfaceFunctionSpace]
     is_delta_pinn: bool
 
     def __init__(
@@ -93,7 +96,33 @@ class ForwardProblem(eqx.Module):
         self.ics = ics
         self.dirichlet_bcs = dirichlet_bcs
         self.neumann_bcs = neumann_bcs
+        self.neumann_surfaces = []
+        if isinstance(domain, VariationalDomain):
+            for bc in neumann_bcs:
+                if not 0 <= bc.component < physics.n_dofs:
+                    raise ValueError(
+                        f"NeumannBC on {bc.sideset} has component "
+                        f"{bc.component}, but there are {physics.n_dofs} dofs"
+                    )
+                self.neumann_surfaces.append(
+                    SurfaceFunctionSpace(domain.mesh, bc.sideset)
+                )
         self.is_delta_pinn = is_delta_pinn
+
+    def boundary_work(self, t, us):
+        """
+        Work of the fluxes or tractions in ``neumann_bcs``, i.e. the sum of the
+        integrals of function(x, t) * u over their side sets. Only for
+        variational domains.
+
+        :param us: field values at all nodes
+        """
+        work = jnp.zeros(())
+        for bc, surface in zip(self.neumann_bcs, self.neumann_surfaces):
+            work = work + surface.integrate_product(
+                lambda x: bc.function(x, t), us[:, bc.component]
+            )
+        return work
 
     # TODO a lot of these below are for some backwards
     # compatability during a transition period to
